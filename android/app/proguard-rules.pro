@@ -1,0 +1,4 @@
+-keep class com.nocapocket.android.model.** { *; }
+-keep class com.nocapocket.android.nativebridge.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**

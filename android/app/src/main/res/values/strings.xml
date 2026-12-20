@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">NOCA Pocket</string>
+    <string name="accessibility_service_label">NOCA Pocket Controller</string>
+    <string name="accessibility_service_description">Allows NOCA Pocket to inspect Android screen trees and perform approved UI taps, scrolling, and navigation under OpenShell Sandbox policies.</string>
+</resources>

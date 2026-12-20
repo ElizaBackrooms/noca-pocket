@@ -1,0 +1,6 @@
+{
+  "name": "NOCA Pocket",
+  "description": "Open-source NVIDIA NOCA computer agent recreated for Android phones with offline local model routing, OpenShell sandbox policies, and online cloud inference.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,24 @@
+# Copy this file to android/local.properties (never commit real keys).
+# Android Studio automatically adds sdk.dir here when you open the project.
+
+# NVIDIA Developer Program (build.nvidia.com) — 1M context NIM catalog (nvapi-...)
+NVIDIA_API_KEY=
+
+# Google Gemini API key
+GEMINI_API_KEY=
+
+# OpenAI API key (e.g., gpt-4.1 1M context)
+OPENAI_API_KEY=
+
+# OpenRouter API key
+OPENROUTER_API_KEY=
+
+# Anthropic API key
+ANTHROPIC_API_KEY=
+
+# Custom OpenAI-compatible provider (e.g., Groq, Together, Fireworks, self-hosted vLLM)
+CUSTOM_OPENAI_BASE_URL=
+CUSTOM_OPENAI_API_KEY=
+
+# Optional NOCA Pocket hosted cloud bridge URL
+NOCA_CLOUD_ENDPOINT=
