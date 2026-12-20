@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import {
+  BookOpen,
   Check,
   Code2,
   Copy,
   Download,
   FolderArchive,
   RotateCcw,
+  ShieldCheck,
   Smartphone,
   Wifi,
   WifiOff,
@@ -18,6 +20,58 @@ import type {
   RouterAliases,
 } from '../lib/types';
 import { PWAInstallButton } from './PWAInstallButton';
+import setupInstallApkImg from '../assets/images/setup_step_install_apk_1797808301174.jpg';
+import setupRestrictedImg from '../assets/images/setup_step_restricted_settings_1797808302326.jpg';
+import setupAccessibilityImg from '../assets/images/setup_step_accessibility_1797808303209.jpg';
+import setupLiveCallImg from '../assets/images/setup_step_live_call_1797808304442.jpg';
+
+const BEGINNER_SETUP_STEPS = [
+  {
+    step: 'Step 1',
+    title: 'Download & Install the App on Your Phone',
+    image: setupInstallApkImg,
+    imageAlt: 'Android APK installation screen showing Allow from this source and the Install button',
+    bullets: [
+      'Tap "Download Android Project (.zip)" below and build the APK (either push to GitHub so Actions builds app-debug.apk automatically, or open in Android Studio).',
+      'Transfer app-debug.apk to your Android phone and tap it in your Files or Downloads app.',
+      'If Android asks to allow installing unknown apps, tap Settings -> turn on "Allow from this source", then tap Install.',
+    ],
+  },
+  {
+    step: 'Step 2',
+    title: 'Unlock "Restricted Settings" (Android 13, 14, 15)',
+    image: setupRestrictedImg,
+    imageAlt: 'Android App Info screen showing the top-right three-dot menu and Allow restricted settings option',
+    bullets: [
+      'Because this app was installed directly (not from the Play Store), Android blocks Accessibility until you unlock it once.',
+      'Open your phone Settings -> Apps -> See all apps -> tap NOCA Pocket.',
+      'Tap the 3-dot menu (⋮) in the top-right corner and tap "Allow restricted settings". Enter your phone PIN or fingerprint.',
+      'Tip: If you do not see the 3-dot menu yet, try Step 3 once first — Android shows the option right after your first attempt.',
+    ],
+  },
+  {
+    step: 'Step 3',
+    title: 'Turn On Phone Control (Accessibility)',
+    image: setupAccessibilityImg,
+    imageAlt: 'Android Accessibility settings showing Downloaded apps, NOCA Pocket switch turned on, and Allow button',
+    bullets: [
+      'Open NOCA Pocket, go to the Device tab, and tap "Enable Accessibility" (or go to Settings -> Accessibility -> Downloaded apps).',
+      'Tap NOCA Pocket, flip the switch ON, and tap Allow on the confirmation popup.',
+      'Return to NOCA Pocket — you will see a green "Phone Control Active" card. If it still says Not Connected, toggle the switch OFF and back ON once.',
+    ],
+  },
+  {
+    step: 'Step 4',
+    title: 'Add a Free API Key & Start a Live Voice Call',
+    image: setupLiveCallImg,
+    imageAlt: 'NOCA Pocket app showing Phone Control Active and a Live Voice Call in progress with End Call button',
+    bullets: [
+      'Open the Keys tab in NOCA Pocket and paste a free Gemini or NVIDIA Developer API key (your key is encrypted in Android hardware Keystore).',
+      'Go to the Agent tab and tap "Start Call" — it works like a live phone call!',
+      'Speak naturally ("open google chrome app", "turn on battery saver", "take a note"). Keep giving tasks back-to-back, and say "hang up" or tap End Call when finished.',
+    ],
+  },
+];
 
 interface AndroidProjectFileEntry {
   relativePath: string;
@@ -109,6 +163,74 @@ export const AndroidSetupView: React.FC<AndroidSetupViewProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* Beginner Step-by-Step Visual Setup Guide */}
+      <section className="rounded-2xl border border-[#E5DEC9] dark:border-[#332E28] bg-[#FCF9F2] dark:bg-[#221F1B] p-5 sm:p-6 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[#EDE7D7] dark:border-[#2C2722]">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <BookOpen className="w-5 h-5 text-[#486349] dark:text-[#A7C79E]" aria-hidden="true" />
+              <h2 className="text-base font-semibold text-[#2B2721] dark:text-[#F3EDE2]">
+                Step-by-Step Beginner Setup Guide (With Screenshots)
+              </h2>
+            </div>
+            <p className="text-sm text-[#5B5449] dark:text-[#B6AEA0] leading-relaxed">
+              Follow these 4 visual steps on your Android phone to install NOCA Pocket, unlock full phone control, and start talking in Live Call mode.
+            </p>
+          </div>
+          <a
+            href="/api/android/download-zip"
+            download="noca-pocket-android.zip"
+            className="inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2 rounded-xl bg-[#526B53] hover:bg-[#435944] dark:bg-[#5D7A5E] dark:hover:bg-[#4D684E] text-[#FCF9F2] text-sm font-medium transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>Download Android Project</span>
+          </a>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+          {BEGINNER_SETUP_STEPS.map((item) => (
+            <article
+              key={item.step}
+              className="rounded-2xl border border-[#E7E0CE] dark:border-[#332E28] bg-[#F7F3EA] dark:bg-[#1B1815] overflow-hidden flex flex-col"
+            >
+              <div className="aspect-[16/10] w-full bg-[#EFE9DC] dark:bg-[#26221D] overflow-hidden border-b border-[#E7E0CE] dark:border-[#332E28]">
+                <img
+                  src={item.image}
+                  alt={item.imageAlt}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              </div>
+              <div className="p-4 sm:p-5 space-y-2.5 flex-1">
+                <div className="flex items-center gap-2">
+                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-md bg-[#EAEFE6] dark:bg-[#263026] text-[#364F38] dark:text-[#B8D6AF] text-xs font-semibold">
+                    {item.step}
+                  </span>
+                  <h3 className="text-sm font-semibold text-[#2B2721] dark:text-[#F3EDE2]">
+                    {item.title}
+                  </h3>
+                </div>
+                <ul className="space-y-1.5 text-xs text-[#4F493F] dark:text-[#C6BEB0] leading-relaxed list-disc pl-4">
+                  {item.bullets.map((line, idx) => (
+                    <li key={idx}>{line}</li>
+                  ))}
+                </ul>
+              </div>
+            </article>
+          ))}
+        </div>
+
+        <div className="rounded-xl border border-[#D4DEC9] dark:border-[#354635] bg-[#EFF4EC] dark:bg-[#1E271E] p-4 flex items-start gap-3 text-xs text-[#344B36] dark:text-[#BFD9B8] leading-relaxed">
+          <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          <div>
+            <p className="font-semibold">Quick Troubleshooting Tip</p>
+            <p className="mt-0.5">
+              If NOCA Pocket still says "Not Connected" after turning Accessibility ON, make sure you installed the latest v1.3.0 APK (uninstall any older version first), unlock Restricted Settings in Step 2, then toggle NOCA Pocket OFF and ON once in Android Accessibility settings.
+            </p>
+          </div>
+        </div>
+      </section>
+
       {/* Native Android Studio Project (Kotlin + Jetpack Compose) */}
       <section className="rounded-2xl border border-[#E5DEC9] dark:border-[#332E28] bg-[#FCF9F2] dark:bg-[#221F1B] p-5 sm:p-6 space-y-5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-[#EDE7D7] dark:border-[#2C2722]">

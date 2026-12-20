@@ -15,6 +15,7 @@ import {
   isPathWritable,
   isSafeHttpUrl,
   planOfflineNocaTask,
+  resolveFuzzyAppTarget,
   resolveRoute,
 } from './nocaEngine';
 
@@ -353,4 +354,30 @@ test('isSafeHttpUrl and browser_open reject javascript: and data: schemes while 
   assert.equal(execUnsafe.isError, true);
   assert.notEqual(execUnsafe.device.browserUrl, 'javascript:alert(1)');
 });
+
+test('resolveFuzzyAppTarget matches casual phrasing, brand prefixes, and voice typos', () => {
+  assert.deepEqual(resolveFuzzyAppTarget('google chrome app'), { appId: 'browser', displayName: 'Chrome' });
+  assert.deepEqual(resolveFuzzyAppTarget('my chrome browser please'), { appId: 'browser', displayName: 'Chrome' });
+  assert.deepEqual(resolveFuzzyAppTarget('crome'), { appId: 'browser', displayName: 'Chrome' });
+  assert.deepEqual(resolveFuzzyAppTarget('my notes app'), { appId: 'notes', displayName: 'Notes' });
+  assert.deepEqual(resolveFuzzyAppTarget('android setings'), { appId: 'settings', displayName: 'Settings' });
+  assert.deepEqual(resolveFuzzyAppTarget('google gemini app'), { appId: 'gemini', displayName: 'Gemini' });
+  assert.equal(resolveFuzzyAppTarget('app'), null);
+});
+
+test('planOfflineNocaTask handles casual app launch phrases and returns clean natural replies', () => {
+  const result = planOfflineNocaTask(
+    'open google chrome app',
+    DEFAULT_ANDROID_DEVICE,
+    DEFAULT_SANDBOX_FILES,
+    DEFAULT_OPENSHELL_POLICY,
+    'run-chrome'
+  );
+  const launchStep = result.steps.find((s) => s.type === 'app_launch');
+  assert.ok(launchStep);
+  assert.equal(launchStep.target, 'browser');
+  assert.equal(result.finalResponse, 'Opened Chrome.');
+  assert.equal(/nemotron|openshell|noca pocket|model/i.test(result.finalResponse), false);
+});
+
 

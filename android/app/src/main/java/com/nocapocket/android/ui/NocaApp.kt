@@ -1,7 +1,11 @@
 package com.nocapocket.android.ui
 
+import android.Manifest
+import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.provider.Settings
+import android.speech.RecognizerIntent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -17,20 +21,24 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Call
+import androidx.compose.material.icons.outlined.CallEnd
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.Smartphone
 import androidx.compose.material.icons.outlined.VolumeUp
-import android.app.Activity
-import android.speech.RecognizerIntent
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -40,11 +48,14 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -59,10 +70,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.nocapocket.android.agent.AccessibilityConnectionState
+import com.nocapocket.android.agent.NocaAccessibilityService
+import com.nocapocket.android.agent.VoicePhase
 import com.nocapocket.android.model.ExecutionMode
 import com.nocapocket.android.model.NetworkPolicyMode
 import com.nocapocket.android.model.StepStatus
 import com.nocapocket.android.security.VaultSecretSlot
+
+private fun formatCallTimer(totalSeconds: Int): String {
+    val mins = totalSeconds / 60
+    val secs = totalSeconds % 60
+    return String.format("%02d:%02d", mins, secs)
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -71,9 +92,22 @@ fun NocaApp(
     onScreenSecurityChanged: (Boolean) -> Unit = {}
 ) {
     val state by viewModel.uiState.collectAsState()
-    val accessibilityConnected by viewModel.accessibilityConnected.collectAsState()
+    val accessibilityState by viewModel.accessibilityState.collectAsState()
     val activePackage by viewModel.activePackage.collectAsState()
+    val voicePhase by viewModel.voicePhase.collectAsState()
+    val partialTranscript by viewModel.partialTranscript.collectAsState()
+    val voiceRms by viewModel.voiceRms.collectAsState()
+    val voiceError by viewModel.voiceError.collectAsState()
     var selectedTab by remember { mutableIntStateOf(0) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(state.statusBanner) {
+        val banner = state.statusBanner
+        if (!banner.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(banner)
+            viewModel.dismissStatusBanner()
+        }
+    }
 
     // Protect API Key Vault tab against screenshots and Recents thumbnails via FLAG_SECURE
     DisposableEffect(selectedTab) {
@@ -85,10 +119,11 @@ fun NocaApp(
         Triple("Agent", Icons.Outlined.SmartToy, "Agent Studio"),
         Triple("Router", Icons.Outlined.Memory, "Model Router"),
         Triple("Sandbox", Icons.Outlined.Security, "OpenShell Sandbox"),
-        Triple("Device", Icons.Outlined.Smartphone, "Android Controller")
+        Triple("Device", Icons.Outlined.Smartphone, "Setup & Control")
     )
 
     Scaffold(
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
@@ -116,17 +151,28 @@ fun NocaApp(
         when (selectedTab) {
             0 -> AgentTab(
                 state = state,
-                accessibilityConnected = accessibilityConnected,
+                accessibilityState = accessibilityState,
+                activePackage = activePackage,
+                voicePhase = voicePhase,
+                partialTranscript = partialTranscript,
+                voiceRms = voiceRms,
+                voiceError = voiceError,
                 modifier = Modifier.padding(innerPadding),
                 onModeChange = viewModel::setExecutionMode,
-                onRunTask = viewModel::runAgentTask,
+                onRunTask = { promptText, fromVoice -> viewModel.runAgentTask(promptText, fromVoice) },
                 onStopTask = viewModel::cancelActiveRun,
                 onApprove = viewModel::approveStep,
                 onReject = viewModel::rejectStep,
                 onHandoffToGemini = viewModel::handoffToGemini,
+                onRefreshAccessibility = viewModel::refreshAccessibilityStatus,
+                onTestAccessibility = viewModel::testAccessibilityControl,
+                onStartLiveCall = viewModel::startLiveCall,
+                onEndLiveCall = { viewModel.endLiveCall(announce = false) },
+                onInterruptCall = viewModel::interruptLiveCallAndListen,
                 onBuildVoiceIntent = viewModel::buildVoiceInputIntent,
                 onToggleVoiceReplies = viewModel::toggleVoiceReplies,
-                onSpeakText = viewModel::speakText
+                onSpeakText = viewModel::speakText,
+                onClearVoiceError = viewModel::clearVoiceError
             )
 
             1 -> RouterTab(
@@ -152,12 +198,14 @@ fun NocaApp(
 
             3 -> DeviceControllerTab(
                 state = state,
-                accessibilityConnected = accessibilityConnected,
+                accessibilityState = accessibilityState,
                 activePackage = activePackage,
                 modifier = Modifier.padding(innerPadding),
                 onOpenGemini = viewModel::openGeminiApp,
                 onLaunchGeminiVoice = viewModel::launchGeminiVoice,
-                onHandoffToGemini = viewModel::handoffToGemini
+                onHandoffToGemini = viewModel::handoffToGemini,
+                onRefreshAccessibility = viewModel::refreshAccessibilityStatus,
+                onTestAccessibility = viewModel::testAccessibilityControl
             )
         }
     }
@@ -167,29 +215,71 @@ fun NocaApp(
 @Composable
 private fun AgentTab(
     state: NocaUiState,
-    accessibilityConnected: Boolean,
+    accessibilityState: AccessibilityConnectionState,
+    activePackage: String,
+    voicePhase: VoicePhase,
+    partialTranscript: String,
+    voiceRms: Float,
+    voiceError: String?,
     modifier: Modifier,
     onModeChange: (ExecutionMode) -> Unit,
-    onRunTask: (String) -> Unit,
+    onRunTask: (String, Boolean) -> Unit,
     onStopTask: () -> Unit,
     onApprove: (String, String) -> Unit,
     onReject: (String, String) -> Unit,
     onHandoffToGemini: (String) -> Unit,
+    onRefreshAccessibility: () -> Unit,
+    onTestAccessibility: () -> Unit,
+    onStartLiveCall: () -> Boolean,
+    onEndLiveCall: () -> Unit,
+    onInterruptCall: () -> Unit,
     onBuildVoiceIntent: () -> Intent,
     onToggleVoiceReplies: () -> Unit,
-    onSpeakText: (String) -> Unit
+    onSpeakText: (String) -> Unit,
+    onClearVoiceError: () -> Unit
 ) {
     val context = LocalContext.current
     var prompt by remember { mutableStateOf("") }
-    val voiceLauncher = rememberLauncherForActivityResult(
+
+    val fallbackVoiceLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
             val spoken = matches?.firstOrNull()?.trim().orEmpty()
             if (spoken.isNotEmpty()) {
-                prompt = if (prompt.isBlank()) spoken else "$prompt $spoken"
+                onRunTask(spoken, true)
             }
+        }
+    }
+
+    fun launchCallOrFallback() {
+        onClearVoiceError()
+        val started = onStartLiveCall()
+        if (!started) {
+            runCatching { fallbackVoiceLauncher.launch(onBuildVoiceIntent()) }
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            launchCallOrFallback()
+        } else {
+            runCatching { fallbackVoiceLauncher.launch(onBuildVoiceIntent()) }
+        }
+    }
+
+    fun handleStartLiveCallTap() {
+        val hasMic = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasMic) {
+            launchCallOrFallback()
+        } else {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
 
@@ -198,7 +288,7 @@ private fun AgentTab(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (!accessibilityConnected) {
+        if (accessibilityState != AccessibilityConnectionState.CONNECTED) {
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -206,41 +296,226 @@ private fun AgentTab(
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            text = "Enable Full Phone Control",
+                            text = if (accessibilityState == AccessibilityConnectionState.ENABLED_WAITING_BIND) {
+                                "Accessibility Enabled — Flip Off & Back On"
+                            } else {
+                                "Turn On Phone Control (2 Quick Steps)"
+                            },
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "Turn on NOCA Pocket in Android Accessibility Settings so the agent can read screens, open apps, tap buttons, type, and scroll on your phone.",
+                            text = if (accessibilityState == AccessibilityConnectionState.ENABLED_WAITING_BIND) {
+                                "Android sees NOCA Pocket turned ON, but needs a quick refresh. Open Accessibility Settings, turn NOCA Pocket OFF then ON again, and return here."
+                            } else {
+                                "1) If the switch is grayed out on Android 13+, tap App Info below -> tap the 3-dot menu top right -> Allow restricted settings.\n2) Tap Accessibility Settings -> Downloaded apps -> NOCA Pocket -> turn ON -> Allow."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        OutlinedButton(
-                            onClick = {
-                                context.startActivity(
-                                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    )
+                                }
+                            ) {
+                                Text("Accessibility Settings")
                             }
-                        ) {
-                            Text("Open Accessibility Settings")
+                            OutlinedButton(onClick = onRefreshAccessibility) {
+                                Icon(Icons.Outlined.Refresh, contentDescription = "Refresh status")
+                                Spacer(modifier = Modifier.padding(2.dp))
+                                Text("Refresh")
+                            }
+                        }
+                        if (accessibilityState == AccessibilityConnectionState.DISABLED) {
+                            OutlinedButton(
+                                onClick = { NocaAccessibilityService.openAppDetailsSettings(context) }
+                            ) {
+                                Text("App Info (Allow Restricted Settings)")
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Phone Control Active",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "Connected · Active app: $activePackage",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        OutlinedButton(onClick = onTestAccessibility) {
+                            Text("Test")
                         }
                     }
                 }
             }
         }
+
+        // Live Phone Call Card — continuous conversation until user taps End Call
+        item {
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = if (state.isLiveCallActive) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surface
+                    }
+                ),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (state.isLiveCallActive) {
+                                    "Live Call · ${formatCallTimer(state.callDurationSeconds)}"
+                                } else {
+                                    "Live Voice Call"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = when {
+                                    !state.isLiveCallActive ->
+                                        "Tap Start Call to talk back and forth continuously — doesn't stop after one task."
+                                    voicePhase == VoicePhase.LISTENING ->
+                                        "Listening… just speak naturally, or say \"hang up\" to end."
+                                    voicePhase == VoicePhase.THINKING ->
+                                        "Working on it…"
+                                    voicePhase == VoicePhase.SPEAKING ->
+                                        "Speaking… tap Interrupt to talk over me."
+                                    else ->
+                                        "Call connected — ready for your next command."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        if (!state.isLiveCallActive) {
+                            Button(onClick = ::handleStartLiveCallTap) {
+                                Icon(Icons.Outlined.Call, contentDescription = "Start Live Call")
+                                Spacer(modifier = Modifier.padding(3.dp))
+                                Text("Start Call")
+                            }
+                        }
+                    }
+
+                    if (state.isLiveCallActive) {
+                        if (voicePhase == VoicePhase.LISTENING) {
+                            LinearProgressIndicator(
+                                progress = { voiceRms.coerceIn(0.1f, 1f) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                text = if (partialTranscript.isNotBlank()) {
+                                    "\"$partialTranscript\""
+                                } else {
+                                    "Listening…"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onInterruptCall,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                val icon = if (voicePhase == VoicePhase.SPEAKING) {
+                                    Icons.Outlined.GraphicEq
+                                } else {
+                                    Icons.Outlined.Mic
+                                }
+                                val label = when (voicePhase) {
+                                    VoicePhase.LISTENING -> "Send Now"
+                                    VoicePhase.SPEAKING -> "Interrupt"
+                                    else -> "Listen"
+                                }
+                                Icon(icon, contentDescription = label)
+                                Spacer(modifier = Modifier.padding(3.dp))
+                                Text(label)
+                            }
+                            Button(
+                                onClick = onEndLiveCall,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.error,
+                                    contentColor = MaterialTheme.colorScheme.onError
+                                ),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Outlined.CallEnd, contentDescription = "End Call")
+                                Spacer(modifier = Modifier.padding(3.dp))
+                                Text("End Call")
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Speak replies aloud",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Switch(
+                                checked = state.voiceRepliesEnabled,
+                                onCheckedChange = { onToggleVoiceReplies() }
+                            )
+                        }
+                    }
+
+                    if (!voiceError.isNullOrBlank() && voicePhase == VoicePhase.IDLE) {
+                        Text(
+                            text = voiceError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+        }
+
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(
-                        text = if (state.isOnline) "Online · Hybrid routing available" else "Offline · On-device mode",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                         ExecutionMode.entries.forEachIndexed { idx, mode ->
                             SegmentedButton(
@@ -256,41 +531,11 @@ private fun AgentTab(
                     OutlinedTextField(
                         value = prompt,
                         onValueChange = { prompt = it },
-                        label = { Text("Android Agent Task") },
-                        placeholder = { Text("Open Settings, hand off to Gemini app, or write a report...") },
+                        label = { Text("Type a Task") },
+                        placeholder = { Text("e.g., Open Google Chrome and search for weather...") },
                         modifier = Modifier.fillMaxWidth(),
                         minLines = 2
                     )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = "Speak replies",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Switch(
-                                checked = state.voiceRepliesEnabled,
-                                onCheckedChange = { onToggleVoiceReplies() }
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                runCatching { voiceLauncher.launch(onBuildVoiceIntent()) }
-                            }
-                        ) {
-                            Icon(Icons.Outlined.Mic, contentDescription = "Voice input")
-                            Spacer(modifier = Modifier.padding(2.dp))
-                            Text("Voice")
-                        }
-                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -298,7 +543,7 @@ private fun AgentTab(
                     ) {
                         if (state.isRunning) {
                             OutlinedButton(onClick = onStopTask) {
-                                Text("Stop Takeover")
+                                Text("Stop")
                             }
                         } else {
                             OutlinedButton(
@@ -311,11 +556,11 @@ private fun AgentTab(
                         Button(
                             enabled = !state.isRunning && prompt.isNotBlank(),
                             onClick = {
-                                onRunTask(prompt)
+                                onRunTask(prompt, false)
                                 prompt = ""
                             }
                         ) {
-                            Text(if (state.isRunning) "Controlling..." else "Run Agent")
+                            Text(if (state.isRunning) "Working..." else "Run")
                         }
                     }
                 }
@@ -329,45 +574,10 @@ private fun AgentTab(
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "${run.aliasUsed} · ${run.modelName} · ${run.backendLabel}",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
                         text = run.prompt,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
-                    HorizontalDivider()
-                    run.steps.forEach { step ->
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                text = "${step.index}. ${step.title} — ${step.status.name}",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium
-                            )
-                            step.output?.let { out ->
-                                Text(
-                                    text = out,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            if (step.status == StepStatus.AWAITING_APPROVAL) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(onClick = { onApprove(run.id, step.id) }) {
-                                        Text("Approve")
-                                    }
-                                    OutlinedButton(onClick = { onReject(run.id, step.id) }) {
-                                        Text("Reject")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    HorizontalDivider()
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -380,6 +590,37 @@ private fun AgentTab(
                         )
                         OutlinedButton(onClick = { onSpeakText(run.finalResponse) }) {
                             Icon(Icons.Outlined.VolumeUp, contentDescription = "Listen to reply")
+                        }
+                    }
+                    if (run.steps.any { it.status == StepStatus.AWAITING_APPROVAL || !it.output.isNullOrBlank() }) {
+                        HorizontalDivider()
+                        run.steps.forEach { step ->
+                            if (step.status == StepStatus.AWAITING_APPROVAL || !step.output.isNullOrBlank()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = "${step.index}. ${step.title}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    step.output?.let { out ->
+                                        Text(
+                                            text = out,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (step.status == StepStatus.AWAITING_APPROVAL) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Button(onClick = { onApprove(run.id, step.id) }) {
+                                                Text("Approve")
+                                            }
+                                            OutlinedButton(onClick = { onReject(run.id, step.id) }) {
+                                                Text("Reject")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -673,12 +914,14 @@ private fun PolicyToggleRow(label: String, checked: Boolean, onToggle: () -> Uni
 @Composable
 private fun DeviceControllerTab(
     state: NocaUiState,
-    accessibilityConnected: Boolean,
+    accessibilityState: AccessibilityConnectionState,
     activePackage: String,
     modifier: Modifier,
     onOpenGemini: () -> Unit,
     onLaunchGeminiVoice: () -> Unit,
-    onHandoffToGemini: (String) -> Unit
+    onHandoffToGemini: (String) -> Unit,
+    onRefreshAccessibility: () -> Unit,
+    onTestAccessibility: () -> Unit
 ) {
     val context = LocalContext.current
 
@@ -693,12 +936,90 @@ private fun DeviceControllerTab(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Android Accessibility Phone Control", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = when (accessibilityState) {
+                            AccessibilityConnectionState.CONNECTED ->
+                                "Connected · Active app: $activePackage"
+                            AccessibilityConnectionState.ENABLED_WAITING_BIND ->
+                                "Enabled in Settings, waiting to connect · Open Accessibility Settings, toggle NOCA Pocket OFF then ON, then tap Refresh."
+                            AccessibilityConnectionState.DISABLED ->
+                                "Not connected yet · Follow the 4-step guide below to enable full phone control."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = {
+                            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            context.startActivity(intent)
+                        }) {
+                            Text("Accessibility Settings")
+                        }
+                        OutlinedButton(onClick = onRefreshAccessibility) {
+                            Text("Refresh")
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (accessibilityState == AccessibilityConnectionState.CONNECTED) {
+                            OutlinedButton(onClick = onTestAccessibility) {
+                                Text("Test Live Phone Control")
+                            }
+                        } else {
+                            OutlinedButton(onClick = { NocaAccessibilityService.openAppDetailsSettings(context) }) {
+                                Text("App Info (Restricted Settings)")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Beginner Step-by-Step Guide right inside the native app
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Beginner Step-by-Step Setup", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = "Step 1: On Android 13+, tap \"App Info (Restricted Settings)\" above, tap the 3-dot menu in the top-right corner, and tap \"Allow restricted settings\".",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "Step 2: Tap \"Accessibility Settings\" -> tap \"Downloaded apps\" -> tap \"NOCA Pocket\" -> switch \"Use NOCA Pocket\" ON -> tap \"Allow\".",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "Step 3: Open the Router tab -> paste a free NVIDIA Build or Google Gemini API key into the Vault and tap \"Encrypt & Save\" so NOCA can reason smartly across all your apps.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "Step 4: Go back to the Agent tab, tap \"Start Call\", and talk naturally (e.g., \"Open Google Chrome and search for pizza\"). Say \"hang up\" or tap End Call when finished.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Google Gemini Phone App Bridge", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     Text(
                         text = if (state.geminiAppInstalled) {
-                            "Installed · Ready to launch or hand off prompts to com.google.android.apps.bard"
+                            "Installed · Ready to launch or hand off prompts to Google Gemini"
                         } else {
-                            "Install Google Gemini from Play Store for direct intent handoff (share sheet fallback available)."
+                            "Install Google Gemini from Play Store for direct handoff (share sheet fallback available)."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -725,37 +1046,10 @@ private fun DeviceControllerTab(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
             ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Android Accessibility Target Controller", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        text = if (accessibilityConnected) {
-                            "Connected · Active package: $activePackage"
-                        } else {
-                            "Disconnected · Enable NOCA Pocket Controller in Android Accessibility Settings to allow live UI observation and taps."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Button(onClick = {
-                        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        context.startActivity(intent)
-                    }) {
-                        Text("Open Android Accessibility Settings")
-                    }
-                }
-            }
-        }
-
-        item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-            ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Native Runtime Telemetry", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text("Local Runtime & Sandbox", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     Text(
-                        text = "llama.cpp JNI library: ${if (state.nativeLlamaAvailable) "Loaded" else "Not bundled (use Termux 127.0.0.1 or bundle libllama_android.so)"}",
+                        text = "On-device llama.cpp: ${if (state.nativeLlamaAvailable) "Loaded" else "Use Termux 127.0.0.1 or cloud key in Router tab"}",
                         style = MaterialTheme.typography.bodySmall
                     )
                     Text(

@@ -52,7 +52,7 @@
         <!-- Real Android Accessibility Target Controller (NVIDIA NOCA Architecture) -->
         <service
             android:name=".agent.NocaAccessibilityService"
-            android:exported="false"
+            android:exported="true"
             android:label="@string/accessibility_service_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>

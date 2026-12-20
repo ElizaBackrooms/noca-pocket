@@ -1,13 +1,14 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  AudioLines,
   CheckCircle2,
   Cloud,
   Cpu,
   ImagePlus,
   Loader2,
-  Mic,
-  MicOff,
+  Phone,
+  PhoneOff,
   Play,
   ShieldAlert,
   ShieldCheck,
@@ -21,7 +22,8 @@ import {
   X,
 } from 'lucide-react';
 import { QUICK_AGENT_TASKS, resolveRoute } from '../lib/nocaEngine';
-import { combineTranscript } from '../lib/voiceUtils';
+import { formatCallDuration, isHangUpPhrase } from '../lib/voiceUtils';
+import type { UseVoiceAgentResult } from '../hooks/useVoiceAgent';
 import type {
   AgentRun,
   AndroidAppId,
@@ -52,6 +54,8 @@ interface AgentStudioViewProps {
       attachmentName?: string;
       imageBase64?: string;
       imageMimeType?: string;
+      fromVoice?: boolean;
+      onSpeechComplete?: () => void;
     }
   ) => Promise<void>;
   onGeminiHandoff: (prompt: string) => void;
@@ -66,20 +70,11 @@ interface AgentStudioViewProps {
   onOpenMobileDeviceSheet: () => void;
   voiceRepliesEnabled: boolean;
   onToggleVoiceReplies: () => void;
-  voice: {
-    recognitionSupported: boolean;
-    synthesisSupported: boolean;
-    isListening: boolean;
-    isSpeaking: boolean;
-    speakingId: string | null;
-    interimTranscript: string;
-    voiceError: string;
-    startListening: (onFinalTranscript: (transcript: string) => void) => void;
-    stopListening: () => void;
-    speak: (text: string, id?: string) => void;
-    stopSpeaking: () => void;
-    clearVoiceError: () => void;
-  };
+  isLiveCallActive: boolean;
+  callDurationSeconds: number;
+  onStartLiveCall: () => void;
+  onEndLiveCall: (announce?: boolean) => void;
+  voice: UseVoiceAgentResult;
 }
 
 export const AgentStudioView: React.FC<AgentStudioViewProps> = ({
@@ -106,6 +101,10 @@ export const AgentStudioView: React.FC<AgentStudioViewProps> = ({
   onOpenMobileDeviceSheet,
   voiceRepliesEnabled,
   onToggleVoiceReplies,
+  isLiveCallActive,
+  callDurationSeconds,
+  onStartLiveCall,
+  onEndLiveCall,
   voice,
 }) => {
   const [prompt, setPrompt] = useState('');
@@ -116,6 +115,24 @@ export const AgentStudioView: React.FC<AgentStudioViewProps> = ({
     mimeType: string;
   } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const liveCallRef = useRef(isLiveCallActive);
+  const resumeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    liveCallRef.current = isLiveCallActive;
+    if (!isLiveCallActive && resumeTimerRef.current !== null) {
+      window.clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = null;
+    }
+  }, [isLiveCallActive]);
+
+  useEffect(() => {
+    return () => {
+      if (resumeTimerRef.current !== null) {
+        window.clearTimeout(resumeTimerRef.current);
+      }
+    };
+  }, []);
 
   const previewRoute = resolveRoute(
     attachment ? 'vision' : 'planning',
@@ -157,7 +174,7 @@ export const AgentStudioView: React.FC<AgentStudioViewProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (voice.isListening) {
-      voice.stopListening();
+      voice.stopListening(false);
     }
     const cleaned = prompt.trim();
     if (!cleaned) {
@@ -178,15 +195,80 @@ export const AgentStudioView: React.FC<AgentStudioViewProps> = ({
     });
   };
 
-  const handleToggleVoiceInput = () => {
+  const scheduleNextCallListen = (delayMs = 350) => {
+    if (resumeTimerRef.current !== null) {
+      window.clearTimeout(resumeTimerRef.current);
+    }
+    resumeTimerRef.current = window.setTimeout(() => {
+      resumeTimerRef.current = null;
+      if (liveCallRef.current) {
+        beginCallListenTurn();
+      }
+    }, delayMs);
+  };
+
+  const beginCallListenTurn = () => {
     setValidationError('');
-    if (voice.isListening) {
-      voice.stopListening();
+    voice.clearVoiceError();
+    voice.startListening(
+      (spoken) => {
+        const cleaned = spoken.trim();
+        if (!cleaned) {
+          if (liveCallRef.current) scheduleNextCallListen(350);
+          return;
+        }
+        if (isHangUpPhrase(cleaned)) {
+          liveCallRef.current = false;
+          onEndLiveCall(true);
+          return;
+        }
+        const currentAttachment = attachment;
+        setPrompt('');
+        setAttachment(null);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+        void onRunPrompt(cleaned, {
+          attachmentName: currentAttachment?.name,
+          imageBase64: currentAttachment?.base64,
+          imageMimeType: currentAttachment?.mimeType,
+          fromVoice: true,
+          onSpeechComplete: () => {
+            if (liveCallRef.current) {
+              scheduleNextCallListen(320);
+            }
+          },
+        });
+      },
+      {
+        silenceCommitMs: 1350,
+        onNoSpeech: () => {
+          if (liveCallRef.current) {
+            scheduleNextCallListen(400);
+          }
+        },
+      }
+    );
+  };
+
+  const handleToggleLiveCall = () => {
+    setValidationError('');
+    if (isLiveCallActive) {
+      liveCallRef.current = false;
+      onEndLiveCall(false);
       return;
     }
-    voice.startListening((spoken) => {
-      setPrompt((prev) => combineTranscript(prev, spoken));
-    });
+    liveCallRef.current = true;
+    onStartLiveCall();
+    beginCallListenTurn();
+  };
+
+  const handleInterruptCall = () => {
+    setValidationError('');
+    if (voice.isSpeaking) {
+      voice.stopSpeaking();
+    }
+    if (liveCallRef.current) {
+      beginCallListenTurn();
+    }
   };
 
   const handleQuickTask = async (taskPrompt: string) => {
@@ -273,32 +355,34 @@ export const AgentStudioView: React.FC<AgentStudioViewProps> = ({
           {/* Task Composer Form */}
           <form onSubmit={handleSubmit} className="mt-4 space-y-3" noValidate>
             <div>
-              <div className="flex items-center justify-between gap-2 mb-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                 <label
                   htmlFor="noca-agent-prompt"
                   className="block text-xs font-medium text-[#5B5449] dark:text-[#C6BEB0]"
                 >
                   Android Computer Agent Task
                 </label>
-                {voice.synthesisSupported && (
-                  <button
-                    type="button"
-                    aria-pressed={voiceRepliesEnabled}
-                    onClick={onToggleVoiceReplies}
-                    className={`inline-flex items-center gap-1.5 min-h-[30px] px-2.5 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      voiceRepliesEnabled
-                        ? 'bg-[#EAEFE6] dark:bg-[#263026] text-[#364F38] dark:text-[#B8D6AF]'
-                        : 'text-[#726A5D] dark:text-[#9C9385] hover:bg-[#EFE9DC] dark:hover:bg-[#292520]'
-                    }`}
-                  >
-                    {voiceRepliesEnabled ? (
-                      <Volume2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    ) : (
-                      <VolumeX className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    )}
-                    <span>Speak replies</span>
-                  </button>
-                )}
+                <div className="flex items-center gap-1.5">
+                  {voice.synthesisSupported && (
+                    <button
+                      type="button"
+                      aria-pressed={voiceRepliesEnabled}
+                      onClick={onToggleVoiceReplies}
+                      className={`inline-flex items-center gap-1.5 min-h-[30px] px-2.5 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        voiceRepliesEnabled
+                          ? 'bg-[#EAEFE6] dark:bg-[#263026] text-[#364F38] dark:text-[#B8D6AF]'
+                          : 'text-[#726A5D] dark:text-[#9C9385] hover:bg-[#EFE9DC] dark:hover:bg-[#292520]'
+                      }`}
+                    >
+                      {voiceRepliesEnabled ? (
+                        <Volume2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      ) : (
+                        <VolumeX className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      )}
+                      <span>Speak replies</span>
+                    </button>
+                  )}
+                </div>
               </div>
               <textarea
                 id="noca-agent-prompt"
@@ -308,20 +392,91 @@ export const AgentStudioView: React.FC<AgentStudioViewProps> = ({
                   setPrompt(e.target.value);
                   if (validationError) setValidationError('');
                 }}
-                placeholder="Describe or speak an Android task (e.g., Enable Battery Saver, set brightness to 40%, or save a report)"
+                placeholder="Type a task or tap Live Call to talk continuously — stays connected across tasks until you say hang up"
                 className="w-full min-h-[104px] sm:min-h-[88px] rounded-xl border border-[#DFD7C5] dark:border-[#3A342D] bg-[#F7F3EA] dark:bg-[#171512] px-3.5 py-2.5 text-sm text-[#2B2721] dark:text-[#F3EDE2] placeholder:text-[#8E8577] focus:outline-none focus:ring-2 focus:ring-[#526B53] resize-y"
               />
-              {voice.isListening && (
-                <p
+              {isLiveCallActive && (
+                <div
                   role="status"
                   aria-live="polite"
-                  className="mt-1.5 text-xs text-[#364F38] dark:text-[#B8D6AF] flex items-center gap-2"
+                  className="mt-2.5 rounded-xl border border-[#B9CEB5] dark:border-[#3C503C] bg-[#EFF4EC] dark:bg-[#1F2920] px-3.5 py-3 space-y-2.5 text-xs text-[#2F4631] dark:text-[#C5DFBD]"
                 >
-                  <span className="inline-block w-2 h-2 rounded-full bg-[#526B53] dark:bg-[#8FB38E] animate-pulse shrink-0" />
-                  <span className="truncate">
-                    {voice.interimTranscript ? `Listening: "${voice.interimTranscript}"` : 'Listening for your voice command...'}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="inline-block w-2.5 h-2.5 rounded-full bg-[#4E6D50] dark:bg-[#8FB38E] animate-pulse shrink-0" />
+                      <span className="font-semibold">Live Voice Call</span>
+                      <span className="font-mono tabular-nums text-[11px] text-[#566C57] dark:text-[#9FC09B]">
+                        {formatCallDuration(callDurationSeconds)}
+                      </span>
+                      <span className="text-[11px] text-[#566C57] dark:text-[#9FC09B]">
+                        ·{' '}
+                        {isRunning
+                          ? 'Working on it…'
+                          : voice.isSpeaking
+                            ? 'Speaking…'
+                            : voice.isListening
+                              ? 'Listening'
+                              : 'Ready'}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {voice.isListening && voice.interimTranscript && (
+                        <button
+                          type="button"
+                          onClick={() => voice.stopListening(true)}
+                          className="min-h-[32px] px-2.5 rounded-lg bg-[#526B53] hover:bg-[#435944] text-[#FCF9F2] text-[11px] font-medium cursor-pointer"
+                        >
+                          Send now
+                        </button>
+                      )}
+                      {voice.isSpeaking && (
+                        <button
+                          type="button"
+                          onClick={handleInterruptCall}
+                          className="min-h-[32px] px-2.5 rounded-lg bg-[#526B53] hover:bg-[#435944] text-[#FCF9F2] text-[11px] font-medium cursor-pointer"
+                        >
+                          Interrupt
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          liveCallRef.current = false;
+                          onEndLiveCall(false);
+                        }}
+                        className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-lg bg-[#9E3F37] hover:bg-[#84332C] text-[#FCF9F2] text-[11px] font-medium cursor-pointer"
+                      >
+                        <PhoneOff className="w-3 h-3 shrink-0" aria-hidden="true" />
+                        <span>End Call</span>
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-xs text-[#3F5641] dark:text-[#B8D6AF] leading-relaxed">
+                    {voice.interimTranscript
+                      ? `"${voice.interimTranscript}"`
+                      : 'Keep speaking naturally — stays connected for multiple tasks. Say "hang up" or tap End Call anytime.'}
+                  </p>
+                </div>
+              )}
+              {voice.isSpeaking && !isLiveCallActive && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="mt-2 rounded-xl border border-[#DFD7C5] dark:border-[#3A342D] bg-[#F2ECE0] dark:bg-[#26221D] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-[#4A443B] dark:text-[#D4CCB9]"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <AudioLines className="w-3.5 h-3.5 text-[#526B53] dark:text-[#A7C79E] animate-pulse shrink-0" aria-hidden="true" />
+                    <span>Speaking reply…</span>
                   </span>
-                </p>
+                  <button
+                    type="button"
+                    onClick={voice.stopSpeaking}
+                    className="min-h-[28px] px-2 rounded-lg text-[11px] font-medium hover:bg-[#E7DFCE] dark:hover:bg-[#332E28] cursor-pointer"
+                  >
+                    Stop
+                  </button>
+                </div>
               )}
               {voice.voiceError && !voice.isListening && (
                 <p role="alert" className="mt-1.5 text-xs text-[#805C22] dark:text-[#E5C98E]">
@@ -374,25 +529,25 @@ export const AgentStudioView: React.FC<AgentStudioViewProps> = ({
 
                 <button
                   type="button"
-                  disabled={isRunning}
-                  aria-pressed={voice.isListening}
-                  aria-label={voice.isListening ? 'Stop voice input' : 'Start voice input'}
-                  onClick={handleToggleVoiceInput}
+                  disabled={isRunning && !isLiveCallActive}
+                  aria-pressed={isLiveCallActive}
+                  aria-label={isLiveCallActive ? 'End live voice call' : 'Start live voice call'}
+                  onClick={handleToggleLiveCall}
                   className={`inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
-                    voice.isListening
-                      ? 'border-[#526B53] bg-[#EAEFE6] dark:bg-[#263026] text-[#364F38] dark:text-[#B8D6AF]'
-                      : 'border-[#DFD7C5] dark:border-[#3A342D] bg-[#F7F3EA] dark:bg-[#292520] text-[#2B2721] dark:text-[#F3EDE2] hover:bg-[#EFE9DC] dark:hover:bg-[#312C26]'
+                    isLiveCallActive
+                      ? 'border-[#9E3F37] bg-[#9E3F37] hover:bg-[#84332C] text-[#FCF9F2]'
+                      : 'border-[#B8CBB4] dark:border-[#3D503D] bg-[#EAEFE6] dark:bg-[#253025] text-[#324B34] dark:text-[#B8D6AF] hover:bg-[#E0E8DA] dark:hover:bg-[#2C3A2C]'
                   }`}
                 >
-                  {voice.isListening ? (
+                  {isLiveCallActive ? (
                     <>
-                      <MicOff className="w-4 h-4 shrink-0" aria-hidden="true" />
-                      <span>Listening</span>
+                      <PhoneOff className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>End Call ({formatCallDuration(callDurationSeconds)})</span>
                     </>
                   ) : (
                     <>
-                      <Mic className="w-4 h-4 shrink-0" aria-hidden="true" />
-                      <span>Voice</span>
+                      <Phone className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>Live Call</span>
                     </>
                   )}
                 </button>
@@ -499,16 +654,11 @@ export const AgentStudioView: React.FC<AgentStudioViewProps> = ({
                   className="rounded-2xl border border-[#E5DEC9] dark:border-[#332E28] bg-[#FCF9F2] dark:bg-[#221F1B] p-5 space-y-4"
                 >
                   <div className="space-y-1">
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#726A5D] dark:text-[#9C9385]">
-                      <span className="font-mono">
-                        {run.aliasUsed} · {run.modelName} ·{' '}
-                        {run.modeUsed === 'online-cloud'
-                          ? 'Online Cloud'
-                          : run.modeUsed === 'local-http'
-                            ? 'Local HTTP'
-                            : 'Offline Local'}
-                      </span>
-                      <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-sm font-semibold text-[#2B2721] dark:text-[#F3EDE2]">
+                        {run.prompt}
+                      </h3>
+                      <div className="flex items-center gap-2 text-xs text-[#726A5D] dark:text-[#9C9385] shrink-0">
                         {voice.synthesisSupported && (run.finalResponse || run.error) && (
                           <button
                             type="button"
@@ -543,14 +693,10 @@ export const AgentStudioView: React.FC<AgentStudioViewProps> = ({
                           {new Date(run.createdAt).toLocaleTimeString([], {
                             hour: '2-digit',
                             minute: '2-digit',
-                            second: '2-digit',
                           })}
                         </span>
                       </div>
                     </div>
-                    <h3 className="text-sm font-semibold text-[#2B2721] dark:text-[#F3EDE2]">
-                      {run.prompt}
-                    </h3>
                     {run.attachmentName && (
                       <p className="text-xs font-mono text-[#726A5D] dark:text-[#9C9385]">
                         Attachment: {run.attachmentName}

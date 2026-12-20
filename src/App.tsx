@@ -94,6 +94,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('agent');
   const [isRunning, setIsRunning] = useState(false);
   const [showMobileDeviceSheet, setShowMobileDeviceSheet] = useState(false);
+  const [isLiveCallActive, setIsLiveCallActive] = useState(false);
+  const [callDurationSeconds, setCallDurationSeconds] = useState(0);
   const [providerStatus, setProviderStatus] = useState<ProviderStatusMap>(DEFAULT_PROVIDER_STATUS);
   const [shellHistory, setShellHistory] = useState<ShellHistoryItem[]>([
     {
@@ -117,6 +119,17 @@ export default function App() {
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'instant' });
   }, [activeTab]);
+
+  useEffect(() => {
+    if (!isLiveCallActive) {
+      setCallDurationSeconds(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setCallDurationSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isLiveCallActive]);
 
   useEffect(() => {
     let active = true;
@@ -202,9 +215,19 @@ export default function App() {
       attachmentName?: string;
       imageBase64?: string;
       imageMimeType?: string;
+      fromVoice?: boolean;
+      onSpeechComplete?: () => void;
     }
   ) => {
     setIsRunning(true);
+    const shouldSpeakReply = state.voiceRepliesEnabled || Boolean(options?.fromVoice) || isLiveCallActive;
+    const speakIfEnabled = (text: string, id: string) => {
+      if (shouldSpeakReply && text) {
+        voice.speak(text, id, options?.onSpeechComplete);
+      } else {
+        options?.onSpeechComplete?.();
+      }
+    };
     const runId = nextId('run');
     const aliasKey: RouterAliasKey = options?.attachmentName ? 'vision' : 'planning';
 
@@ -267,9 +290,7 @@ export default function App() {
             ...prev,
             runs: [failedRun, ...prev.runs].slice(0, 30),
           }));
-          if (state.voiceRepliesEnabled && failedRun.error) {
-            voice.speak(failedRun.error, failedRun.id);
-          }
+          speakIfEnabled(failedRun.error || '', failedRun.id);
           return;
         }
 
@@ -335,7 +356,7 @@ export default function App() {
           modelName: data.model || route.model.name,
           aliasUsed: route.alias,
           steps: exec.updatedSteps,
-          finalResponse: data.finalResponse || 'Completed online NOCA plan.',
+          finalResponse: data.finalResponse || 'Done.',
           attachmentName: options?.attachmentName,
         };
 
@@ -346,9 +367,7 @@ export default function App() {
           runs: [completedRun, ...prev.runs].slice(0, 30),
           auditLog: appendAuditEntries(prev.auditLog, exec.newAudits),
         }));
-        if (state.voiceRepliesEnabled) {
-          voice.speak(completedRun.finalResponse, completedRun.id);
-        }
+        speakIfEnabled(completedRun.finalResponse, completedRun.id);
         return;
       }
 
@@ -441,9 +460,7 @@ export default function App() {
             runs: [completedRun, ...prev.runs].slice(0, 30),
             auditLog: appendAuditEntries(prev.auditLog, exec.newAudits),
           }));
-          if (state.voiceRepliesEnabled) {
-            voice.speak(completedRun.finalResponse, completedRun.id);
-          }
+          speakIfEnabled(completedRun.finalResponse, completedRun.id);
           return;
         } catch (localErr: unknown) {
           window.clearTimeout(timeout);
@@ -465,9 +482,7 @@ export default function App() {
             ...prev,
             runs: [failedRun, ...prev.runs].slice(0, 30),
           }));
-          if (state.voiceRepliesEnabled && failedRun.error) {
-            voice.speak(failedRun.error, failedRun.id);
-          }
+          speakIfEnabled(failedRun.error || '', failedRun.id);
           return;
         }
       }
@@ -502,9 +517,7 @@ export default function App() {
         runs: [completedRun, ...prev.runs].slice(0, 30),
         auditLog: appendAuditEntries(prev.auditLog, exec.newAudits),
       }));
-      if (state.voiceRepliesEnabled) {
-        voice.speak(completedRun.finalResponse, completedRun.id);
-      }
+      speakIfEnabled(completedRun.finalResponse, completedRun.id);
     } finally {
       setIsRunning(false);
     }
@@ -609,14 +622,14 @@ export default function App() {
         });
         const remainingApprovals = nextSteps.filter((s) => s.status === 'awaiting_approval').length;
         const cleanedSummary = run.finalResponse
-          .replace(/\s*\d+\s+step\(s\)\s+paused awaiting your OpenShell approval\./i, '')
+          .replace(/\s*\d+\s+step(?:\(s\)|s)?\s+(?:paused awaiting your OpenShell approval|needs? your approval first)\./i, '')
           .trim();
         const nextSummary =
           remainingApprovals > 0
-            ? `${cleanedSummary} ${remainingApprovals} step(s) paused awaiting your OpenShell approval.`
+            ? `${cleanedSummary} ${remainingApprovals} step${remainingApprovals > 1 ? 's need' : ' needs'} your approval first.`
             : approvedStepError
               ? `${cleanedSummary} Approved step failed: ${approvedStepError}`
-              : `${cleanedSummary} OpenShell approval granted and executed.`;
+              : `${cleanedSummary} Approved and completed.`;
         return {
           ...run,
           steps: nextSteps,
@@ -658,12 +671,12 @@ export default function App() {
           };
         });
         const cleanedSummary = run.finalResponse
-          .replace(/\s*\d+\s+step\(s\)\s+paused awaiting your OpenShell approval\./i, '')
+          .replace(/\s*\d+\s+step(?:\(s\)|s)?\s+(?:paused awaiting your OpenShell approval|needs? your approval first)\./i, '')
           .trim();
         return {
           ...run,
           steps: nextSteps,
-          finalResponse: `${cleanedSummary} Pending step rejected by user.`,
+          finalResponse: `${cleanedSummary} Step cancelled.`,
         };
       });
 
@@ -1031,6 +1044,22 @@ export default function App() {
                   if (!nextVal) voice.stopSpeaking();
                   return { ...prev, voiceRepliesEnabled: nextVal };
                 });
+              }}
+              isLiveCallActive={isLiveCallActive}
+              callDurationSeconds={callDurationSeconds}
+              onStartLiveCall={() => {
+                setIsLiveCallActive(true);
+                if (!state.voiceRepliesEnabled) {
+                  setState((s) => ({ ...s, voiceRepliesEnabled: true }));
+                }
+              }}
+              onEndLiveCall={(announce?: boolean) => {
+                setIsLiveCallActive(false);
+                voice.stopListening(false);
+                voice.stopSpeaking();
+                if (announce) {
+                  voice.speak('Call ended.');
+                }
               }}
               voice={voice}
             />

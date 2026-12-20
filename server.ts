@@ -60,29 +60,34 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-const NOCA_SYSTEM_INSTRUCTION = `You are NOCA Pocket, an open-source Android Computer Agent modeled on NVIDIA NOCA (Open Computer Agent) with OpenShell Sandbox governance.
-Given a user request and the current Android device state and sandbox file list, produce a concise, structured execution plan using ONLY the allowed step types:
+const NOCA_SYSTEM_INSTRUCTION = `You are a calm, helpful Android phone assistant inside NOCA Pocket.
+Given a user's casual voice or text request and the current Android device state and file list, reason flexibly about what the user actually means:
+- Never require exact app titles or rigid phrasing. For example, "open google chrome app", "launch crome", "open my browser", or "pull up chrome" all mean opening "browser"; "my notes" or "notepad" means "notes"; "phone settings" means "settings"; "my files" means "files"; "gemini app" means "gemini".
+- Infer intent from casual spoken English, typos, and follow-up commands.
+
+Produce a concise, structured execution plan using ONLY the allowed step types:
 - "observe" (inspect device state or screenshot)
 - "plan" (reasoning step)
 - "app_launch" (target must be one of: "home", "settings", "files", "terminal", "notes", "browser", "gemini")
 - "ui_toggle" (for Android settings: set target to "batterySaver", "wifiEnabled", "airplaneMode", or "brightness", and provide settingValue as string e.g. "true", "false", or "40")
 - "file_write" (target is full path like "/sdcard/Documents/report.txt" or "/sdcard/NocaSandbox/script.sh", content is the file text)
 - "note_create" (noteTitle and content for Android Notes)
-- "shell_exec" (command is an OpenShell/Termux command such as "ls /sdcard/NocaSandbox", "cat /sdcard/Documents/field-notes.txt", "noca router status", "rm /data/local/tmp/controller.log")
+- "shell_exec" (command is a sandbox command such as "ls /sdcard/NocaSandbox", "cat /sdcard/Documents/field-notes.txt", "noca router status", "rm /data/local/tmp/controller.log")
 - "browser_open" (target is an https URL)
 - "gemini_handoff" (hands off a prompt or summary directly to the Google Gemini app on the Android phone via com.google.android.apps.bard Intent; put the handoff prompt in "content" and target "com.google.android.apps.bard")
 - "respond" (final step)
 
 Respond ONLY with valid JSON matching:
 {"finalResponse": "string", "steps": [{"type": "...", "title": "...", "detail": "...", "target": "...", "command": "...", "content": "...", "noteTitle": "...", "settingValue": "..."}]}
-Keep plans tight (3 to 6 concrete steps). Write a crisp, helpful finalResponse summarizing what actions were planned for the Android phone.`;
+Keep plans tight (2 to 5 concrete steps).
+CRITICAL for finalResponse: Write 1 short, natural spoken sentence confirming what you did (for example: "Opened Chrome." or "Turned on Battery Saver and lowered brightness to 35%."). NEVER mention model names, AI providers, APIs, routing, or sandbox internals.`;
 
 const NOCA_PLAN_SCHEMA = {
   type: 'object',
   properties: {
     finalResponse: {
       type: 'string',
-      description: 'Concise plain-language summary of the completed Android agent plan and answer.',
+      description: 'One short, natural spoken sentence confirming what was done. Never mention model names or technical internals.',
     },
     steps: {
       type: 'array',
@@ -152,17 +157,17 @@ function parseModelPlanJson(rawText: string, fallbackLabel: string): ParsedPlan 
   }
 
   return {
-    finalResponse: trimmed || `Plan completed via ${fallbackLabel}.`,
+    finalResponse: trimmed || 'Done.',
     steps: [
       {
         type: 'observe',
         title: 'Read Android context',
-        detail: `Inspected Android sandbox state via ${fallbackLabel}.`,
+        detail: 'Checked current device state.',
       },
       {
         type: 'respond',
-        title: 'Deliver agent answer',
-        detail: trimmed.slice(0, 220) || 'Completed response.',
+        title: 'Deliver reply',
+        detail: trimmed.slice(0, 220) || 'Done.',
       },
     ],
   };
@@ -507,7 +512,7 @@ async function startServer() {
         });
         res.json({
           model: `NVIDIA NIM · ${targetModel}`,
-          finalResponse: parsed.finalResponse ?? `Plan generated via NVIDIA NIM (${targetModel}).`,
+          finalResponse: parsed.finalResponse || 'Done.',
           steps: Array.isArray(parsed.steps) ? parsed.steps : [],
         });
         return;
@@ -532,7 +537,7 @@ async function startServer() {
         });
         res.json({
           model: `OpenAI · ${targetModel}`,
-          finalResponse: parsed.finalResponse ?? `Plan generated via OpenAI (${targetModel}).`,
+          finalResponse: parsed.finalResponse || 'Done.',
           steps: Array.isArray(parsed.steps) ? parsed.steps : [],
         });
         return;
@@ -561,7 +566,7 @@ async function startServer() {
         });
         res.json({
           model: `OpenRouter · ${targetModel}`,
-          finalResponse: parsed.finalResponse ?? `Plan generated via OpenRouter (${targetModel}).`,
+          finalResponse: parsed.finalResponse || 'Done.',
           steps: Array.isArray(parsed.steps) ? parsed.steps : [],
         });
         return;
@@ -584,7 +589,7 @@ async function startServer() {
         });
         res.json({
           model: `Anthropic · ${targetModel}`,
-          finalResponse: parsed.finalResponse ?? `Plan generated via Anthropic (${targetModel}).`,
+          finalResponse: parsed.finalResponse || 'Done.',
           steps: Array.isArray(parsed.steps) ? parsed.steps : [],
         });
         return;
@@ -618,7 +623,7 @@ async function startServer() {
         });
         res.json({
           model: `Custom Cloud · ${targetModel}`,
-          finalResponse: parsed.finalResponse ?? `Plan generated via Custom OpenAI endpoint.`,
+          finalResponse: parsed.finalResponse || 'Done.',
           steps: Array.isArray(parsed.steps) ? parsed.steps : [],
         });
         return;
@@ -674,7 +679,7 @@ async function startServer() {
 
       res.json({
         model: 'Gemini Helium Cloud',
-        finalResponse: parsed.finalResponse ?? 'Plan generated via NOCA online cloud bridge.',
+        finalResponse: parsed.finalResponse || 'Done.',
         steps: Array.isArray(parsed.steps) ? parsed.steps : [],
       });
     } catch (err: unknown) {

@@ -2,9 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   combineTranscript,
+  formatCallDuration,
   formatSpeechText,
   getSpeechRecognitionCtor,
+  isHangUpPhrase,
   mapSpeechErrorToMessage,
+  mergeLiveTranscript,
+  pickPreferredVoice,
   type SpeechRecognitionConstructor,
 } from './voiceUtils';
 
@@ -43,3 +47,39 @@ test('getSpeechRecognitionCtor detects standard or webkit prefixed constructor',
   assert.equal(getSpeechRecognitionCtor({ webkitSpeechRecognition: FakeCtor }), FakeCtor);
   assert.equal(getSpeechRecognitionCtor({ SpeechRecognition: FakeCtor }), FakeCtor);
 });
+
+test('pickPreferredVoice selects natural language-matched voices over robotic fallbacks', () => {
+  const voices = [
+    { name: 'eSpeak Robot', lang: 'en-US', localService: true, default: true },
+    { name: 'Google US English Natural', lang: 'en-US', localService: true, default: false },
+    { name: 'French Natural', lang: 'fr-FR', localService: true, default: false },
+  ];
+  assert.equal(pickPreferredVoice(voices, 'en-US')?.name, 'Google US English Natural');
+  assert.equal(pickPreferredVoice(voices, 'fr-FR')?.name, 'French Natural');
+  assert.equal(pickPreferredVoice([], 'en-US'), null);
+});
+
+test('mergeLiveTranscript smoothly combines committed and interim speech chunks', () => {
+  assert.equal(mergeLiveTranscript('open youtube', 'and search lofi'), 'open youtube and search lofi');
+  assert.equal(mergeLiveTranscript('', 'turn on battery saver'), 'turn on battery saver');
+  assert.equal(mergeLiveTranscript('go home', ''), 'go home');
+});
+
+test('isHangUpPhrase detects natural hang-up commands without false positives', () => {
+  assert.equal(isHangUpPhrase('hang up'), true);
+  assert.equal(isHangUpPhrase('End call please'), true);
+  assert.equal(isHangUpPhrase('Okay goodbye!'), true);
+  assert.equal(isHangUpPhrase("that's all"), true);
+  assert.equal(isHangUpPhrase('open google chrome app'), false);
+  assert.equal(isHangUpPhrase(''), false);
+});
+
+test('formatCallDuration formats live call timer cleanly as mm:ss', () => {
+  assert.equal(formatCallDuration(0), '00:00');
+  assert.equal(formatCallDuration(9), '00:09');
+  assert.equal(formatCallDuration(65), '01:05');
+  assert.equal(formatCallDuration(605), '10:05');
+  assert.equal(formatCallDuration(-4), '00:00');
+});
+
+

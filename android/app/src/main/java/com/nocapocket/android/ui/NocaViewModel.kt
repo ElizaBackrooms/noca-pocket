@@ -7,9 +7,11 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.nocapocket.android.agent.AccessibilityConnectionState
 import com.nocapocket.android.agent.GeminiAppBridge
 import com.nocapocket.android.agent.NocaAccessibilityService
 import com.nocapocket.android.agent.NocaVoiceController
+import com.nocapocket.android.agent.VoicePhase
 import com.nocapocket.android.model.AgentActionType
 import com.nocapocket.android.model.AgentRun
 import com.nocapocket.android.model.AgentStep
@@ -35,6 +37,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -59,7 +62,9 @@ data class NocaUiState(
     val nvidiaKeyConfigured: Boolean = false,
     val vaultSlots: List<VaultSlotStatus> = emptyList(),
     val nativeLlamaAvailable: Boolean = false,
-    val voiceRepliesEnabled: Boolean = false,
+    val voiceRepliesEnabled: Boolean = true,
+    val isLiveCallActive: Boolean = false,
+    val callDurationSeconds: Int = 0,
     val statusBanner: String? = null
 )
 
@@ -72,26 +77,195 @@ class NocaViewModel(application: Application) : AndroidViewModel(application) {
     private val sandbox = OpenShellSandbox(application)
     private val voiceController = NocaVoiceController(application)
     private var activeRunJob: Job? = null
+    private var callTimerJob: Job? = null
+    private var callRearmJob: Job? = null
 
     private val _uiState = MutableStateFlow(loadInitialState())
     val uiState: StateFlow<NocaUiState> = _uiState.asStateFlow()
 
     val accessibilityConnected: StateFlow<Boolean> = NocaAccessibilityService.isConnected
+    val accessibilityState: StateFlow<AccessibilityConnectionState> = NocaAccessibilityService.connectionState
     val activePackage: StateFlow<String> = NocaAccessibilityService.activePackage
     val isSpeaking: StateFlow<Boolean> = voiceController.isSpeaking
+    val voicePhase: StateFlow<VoicePhase> = voiceController.voicePhase
+    val partialTranscript: StateFlow<String> = voiceController.partialTranscript
+    val voiceRms: StateFlow<Float> = voiceController.rmsLevel
+    val voiceError: StateFlow<String?> = voiceController.voiceError
 
-    fun cancelActiveRun() {
-        activeRunJob?.cancel()
-        activeRunJob = null
+    init {
+        refreshAccessibilityStatus()
+    }
+
+    fun refreshAccessibilityStatus() {
+        val state = NocaAccessibilityService.refreshConnectionStatus(getApplication())
+        if (state == AccessibilityConnectionState.CONNECTED) {
+            _uiState.update { prev ->
+                if (prev.statusBanner?.contains("Accessibility", ignoreCase = true) == true) {
+                    prev.copy(statusBanner = "Phone control connected and ready.")
+                } else prev
+            }
+        }
+    }
+
+    fun testAccessibilityControl() {
+        val status = NocaAccessibilityService.refreshConnectionStatus(getApplication())
+        val svc = NocaAccessibilityService.instance
+        if (status != AccessibilityConnectionState.CONNECTED || svc == null) {
+            val msg = if (status == AccessibilityConnectionState.ENABLED_WAITING_BIND) {
+                "NOCA Pocket is turned ON in Settings, but Android hasn't bound it yet. Toggle it OFF and back ON in Accessibility Settings."
+            } else {
+                "Accessibility service is still off. Enable NOCA Pocket in Android Accessibility Settings."
+            }
+            _uiState.update { it.copy(statusBanner = msg) }
+            return
+        }
+        val pkg = svc.currentForegroundPackage()
+        val count = svc.captureUiTree(40).size
         _uiState.update {
             it.copy(
-                isRunning = false,
-                statusBanner = "Stopped active phone control session."
+                statusBanner = "Live phone control verified: reading $count screen elements in $pkg."
             )
         }
     }
 
-    fun buildVoiceInputIntent(): Intent = voiceController.buildListenIntent()
+    fun dismissStatusBanner() {
+        _uiState.update { it.copy(statusBanner = null) }
+    }
+
+    fun cancelActiveRun() {
+        activeRunJob?.cancel()
+        activeRunJob = null
+        voiceController.setThinking(false)
+        _uiState.update {
+            it.copy(
+                isRunning = false,
+                statusBanner = "Stopped current action."
+            )
+        }
+        if (_uiState.value.isLiveCallActive) {
+            scheduleLiveCallListen(delayMs = 300L)
+        }
+    }
+
+    fun isInlineVoiceAvailable(): Boolean = voiceController.isInlineRecognitionAvailable()
+
+    fun buildVoiceInputIntent(): Intent =
+        voiceController.buildListenIntent(preferOffline = !router.isDeviceOnline())
+
+    fun startLiveCall(): Boolean {
+        if (!voiceController.isInlineRecognitionAvailable()) {
+            return false
+        }
+        voiceController.clearError()
+        _uiState.update {
+            it.copy(
+                isLiveCallActive = true,
+                voiceRepliesEnabled = true,
+                callDurationSeconds = 0
+            )
+        }
+        startCallTimer()
+        listenNextLiveCallTurn()
+        return true
+    }
+
+    fun endLiveCall(announce: Boolean = false) {
+        callTimerJob?.cancel()
+        callTimerJob = null
+        callRearmJob?.cancel()
+        callRearmJob = null
+        activeRunJob?.cancel()
+        activeRunJob = null
+        voiceController.setThinking(false)
+        voiceController.stopListening(commitPartialIfPresent = false)
+        if (!announce) {
+            voiceController.stopSpeaking()
+        }
+        _uiState.update {
+            it.copy(
+                isLiveCallActive = false,
+                isRunning = false,
+                callDurationSeconds = 0
+            )
+        }
+        if (announce) {
+            voiceController.speakReply("Call ended.")
+        }
+    }
+
+    fun interruptLiveCallAndListen() {
+        if (!_uiState.value.isLiveCallActive) {
+            startLiveCall()
+            return
+        }
+        callRearmJob?.cancel()
+        voiceController.stopSpeaking()
+        if (voiceController.voicePhase.value == VoicePhase.LISTENING) {
+            voiceController.stopListening(commitPartialIfPresent = true)
+        } else {
+            listenNextLiveCallTurn()
+        }
+    }
+
+    private fun startCallTimer() {
+        callTimerJob?.cancel()
+        callTimerJob = viewModelScope.launch {
+            while (isActive && _uiState.value.isLiveCallActive) {
+                delay(1000L)
+                if (_uiState.value.isLiveCallActive) {
+                    _uiState.update { it.copy(callDurationSeconds = it.callDurationSeconds + 1) }
+                }
+            }
+        }
+    }
+
+    private fun scheduleLiveCallListen(delayMs: Long = 350L) {
+        callRearmJob?.cancel()
+        callRearmJob = viewModelScope.launch {
+            delay(delayMs)
+            if (_uiState.value.isLiveCallActive && !_uiState.value.isRunning) {
+                listenNextLiveCallTurn()
+            }
+        }
+    }
+
+    private fun listenNextLiveCallTurn() {
+        if (!_uiState.value.isLiveCallActive) return
+        voiceController.startInlineListening(
+            preferOffline = !router.isDeviceOnline(),
+            onSilenceOrNoMatch = {
+                // Keep the live call connected smoothly while the user thinks
+                if (_uiState.value.isLiveCallActive && !_uiState.value.isRunning) {
+                    scheduleLiveCallListen(delayMs = 500L)
+                }
+            },
+            onFinalResult = { spoken ->
+                val cleaned = spoken.trim()
+                if (cleaned.isEmpty()) {
+                    scheduleLiveCallListen(delayMs = 400L)
+                } else if (isHangUpCommand(cleaned)) {
+                    endLiveCall(announce = true)
+                } else {
+                    runAgentTask(cleaned, fromVoice = true)
+                }
+            }
+        )
+    }
+
+    private fun isHangUpCommand(spoken: String): Boolean {
+        val norm = spoken.lowercase().replace(Regex("[^a-z ]"), " ").replace(Regex("\\s+"), " ").trim()
+        return norm in setOf(
+            "end call",
+            "hang up",
+            "stop call",
+            "end the call",
+            "goodbye",
+            "bye",
+            "bye noca",
+            "stop listening",
+            "disconnect"
+        )
+    }
 
     fun toggleVoiceReplies() {
         _uiState.update { prev ->
@@ -110,7 +284,13 @@ class NocaViewModel(application: Application) : AndroidViewModel(application) {
         voiceController.stopSpeaking()
     }
 
+    fun clearVoiceError() {
+        voiceController.clearError()
+    }
+
     override fun onCleared() {
+        callTimerJob?.cancel()
+        callRearmJob?.cancel()
         voiceController.release()
         super.onCleared()
     }
@@ -152,7 +332,7 @@ class NocaViewModel(application: Application) : AndroidViewModel(application) {
             nvidiaKeyConfigured = keyVault.isConfigured(VaultSecretSlot.NVIDIA),
             vaultSlots = keyVault.getStatusSnapshot(),
             nativeLlamaAvailable = NativeLlamaBridge.isNativeLibraryAvailable(),
-            voiceRepliesEnabled = prefs.getBoolean("voiceRepliesEnabled", false)
+            voiceRepliesEnabled = prefs.getBoolean("voiceRepliesEnabled", true)
         )
     }
 
@@ -357,87 +537,137 @@ class NocaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun runAgentTask(prompt: String) {
+    fun runAgentTask(prompt: String, fromVoice: Boolean = false) {
         val cleaned = prompt.trim()
         if (cleaned.isEmpty()) return
 
+        refreshAccessibilityStatus()
         activeRunJob?.cancel()
         activeRunJob = viewModelScope.launch {
+            voiceController.setThinking(true)
             _uiState.update { it.copy(isRunning = true, isOnline = router.isDeviceOnline()) }
-            val current = _uiState.value
-            val liveScreen = NocaAccessibilityService.instance?.formatUiTreeForModel(40).orEmpty()
 
-            val plan = router.planTask(
-                prompt = cleaned,
-                mode = current.mode,
-                aliases = current.aliases,
-                models = current.models,
-                policy = current.policy,
-                localEndpointUrl = current.localEndpointUrl,
-                localModelId = current.localModelId,
-                screenSnapshot = liveScreen,
-                cloudBridgeUrl = current.cloudBridgeUrl
-            )
-
-            val newAudits = mutableListOf<AuditEntry>()
-            val executedSteps = plan.steps.map { step ->
-                val eval = sandbox.evaluateStep(step, current.policy)
-                newAudits.add(
-                    AuditEntry(
-                        id = "audit-${step.id}",
-                        timestampMs = System.currentTimeMillis(),
-                        summary = step.title,
-                        decision = eval.decision,
-                        reason = eval.reason
-                    )
-                )
-
-                when (eval.decision) {
-                    PolicyDecision.BLOCKED -> step.copy(
-                        policyDecision = eval.decision,
-                        policyReason = eval.reason,
-                        status = StepStatus.BLOCKED
-                    )
-
-                    PolicyDecision.REQUIRES_APPROVAL -> step.copy(
-                        policyDecision = eval.decision,
-                        policyReason = eval.reason,
-                        status = StepStatus.AWAITING_APPROVAL
-                    )
-
-                    PolicyDecision.ALLOWED -> {
-                        val output = executeStepOnAndroid(step, current.policy)
-                        // Brief pause between UI steps so Android windows & animations settle
-                        if (step.type in setOf(
-                                AgentActionType.APP_LAUNCH,
-                                AgentActionType.UI_TAP,
-                                AgentActionType.UI_TYPE,
-                                AgentActionType.UI_SCROLL,
-                                AgentActionType.GLOBAL_NAV
-                            )
-                        ) {
-                            delay(450)
-                        }
-                        step.copy(
-                            policyDecision = eval.decision,
-                            policyReason = eval.reason,
-                            status = StepStatus.COMPLETED,
-                            output = output
-                        )
-                    }
-                }
+            val ctx = getApplication<Application>()
+            val installedApps = withContext(Dispatchers.IO) {
+                NocaAccessibilityService.listInstalledAppNames(ctx, 60)
             }
 
+            val runId = "run-${System.currentTimeMillis()}"
+            val allExecutedSteps = mutableListOf<AgentStep>()
+            val newAudits = mutableListOf<AuditEntry>()
+            val previousActions = mutableListOf<String>()
+
+            var latestBackend = "On-Device"
+            var latestModel = "Nemotron-Mini-4B-Instruct"
+            var latestAlias = "noca/planning"
+            var latestResponse = "Done."
+
+            val maxTurns = 5
+            var turn = 0
+            while (turn < maxTurns) {
+                turn += 1
+                val current = _uiState.value
+                val liveScreen = NocaAccessibilityService.instance?.formatUiTreeForModel(50).orEmpty()
+
+                val plan = router.planTask(
+                    prompt = cleaned,
+                    mode = current.mode,
+                    aliases = current.aliases,
+                    models = current.models,
+                    policy = current.policy,
+                    localEndpointUrl = current.localEndpointUrl,
+                    localModelId = current.localModelId,
+                    screenSnapshot = liveScreen,
+                    previousActions = previousActions,
+                    installedApps = installedApps,
+                    cloudBridgeUrl = current.cloudBridgeUrl
+                )
+
+                latestBackend = plan.backendLabel
+                latestModel = plan.modelName
+                latestAlias = plan.aliasUsed
+                latestResponse = plan.finalResponse
+
+                var awaitingApproval = false
+                for (rawStep in plan.steps) {
+                    val step = rawStep.copy(
+                        id = "$runId-t$turn-${allExecutedSteps.size + 1}",
+                        index = allExecutedSteps.size + 1
+                    )
+                    val eval = sandbox.evaluateStep(step, current.policy)
+                    newAudits.add(
+                        AuditEntry(
+                            id = "audit-${step.id}",
+                            timestampMs = System.currentTimeMillis(),
+                            summary = step.title,
+                            decision = eval.decision,
+                            reason = eval.reason
+                        )
+                    )
+
+                    val finishedStep = when (eval.decision) {
+                        PolicyDecision.BLOCKED -> {
+                            previousActions.add("${step.title} -> BLOCKED (${eval.reason})")
+                            step.copy(
+                                policyDecision = eval.decision,
+                                policyReason = eval.reason,
+                                status = StepStatus.BLOCKED
+                            )
+                        }
+
+                        PolicyDecision.REQUIRES_APPROVAL -> {
+                            awaitingApproval = true
+                            previousActions.add("${step.title} -> AWAITING APPROVAL")
+                            step.copy(
+                                policyDecision = eval.decision,
+                                policyReason = eval.reason,
+                                status = StepStatus.AWAITING_APPROVAL
+                            )
+                        }
+
+                        PolicyDecision.ALLOWED -> {
+                            val output = executeStepOnAndroid(step, current.policy)
+                            previousActions.add("${step.title} -> $output")
+                            step.copy(
+                                policyDecision = eval.decision,
+                                policyReason = eval.reason,
+                                status = StepStatus.COMPLETED,
+                                output = output
+                            )
+                        }
+                    }
+                    allExecutedSteps.add(finishedStep)
+                }
+
+                val canContinueMultiTurn = !plan.done &&
+                    !plan.isOfflineFallback &&
+                    !awaitingApproval &&
+                    NocaAccessibilityService.instance != null &&
+                    turn < maxTurns
+
+                if (!canContinueMultiTurn) break
+                delay(500)
+            }
+
+            // If an app launch failed, reflect the real message naturally
+            val launchError = allExecutedSteps.firstOrNull {
+                it.type == AgentActionType.APP_LAUNCH &&
+                    (it.output?.startsWith("Couldn't open", ignoreCase = true) == true ||
+                        it.output?.contains("couldn't find", ignoreCase = true) == true)
+            }?.output
+            val finalSpoken = launchError ?: latestResponse
+
             val run = AgentRun(
-                id = "run-${System.currentTimeMillis()}",
+                id = runId,
                 prompt = cleaned,
-                backendLabel = plan.backendLabel,
-                modelName = plan.modelName,
-                aliasUsed = plan.aliasUsed,
-                steps = executedSteps,
-                finalResponse = plan.finalResponse
+                backendLabel = latestBackend,
+                modelName = latestModel,
+                aliasUsed = latestAlias,
+                steps = allExecutedSteps,
+                finalResponse = finalSpoken
             )
 
+            voiceController.setThinking(false)
             _uiState.update { prev ->
                 prev.copy(
                     isRunning = false,
@@ -448,8 +678,17 @@ class NocaViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 )
             }
-            if (_uiState.value.voiceRepliesEnabled) {
-                voiceController.speakReply(run.finalResponse)
+
+            val inCall = _uiState.value.isLiveCallActive
+            val shouldSpeak = _uiState.value.voiceRepliesEnabled || inCall || fromVoice
+            if (shouldSpeak) {
+                voiceController.speakReply(run.finalResponse) {
+                    if (_uiState.value.isLiveCallActive && !_uiState.value.isRunning) {
+                        scheduleLiveCallListen(delayMs = 350L)
+                    }
+                }
+            } else if (inCall) {
+                scheduleLiveCallListen(delayMs = 350L)
             }
         }
     }
@@ -531,19 +770,34 @@ class NocaViewModel(application: Application) : AndroidViewModel(application) {
             AgentActionType.OBSERVE -> {
                 val svc = NocaAccessibilityService.instance
                 if (svc != null) {
-                    val nodes = svc.captureUiTree(25)
-                    "Observed ${nodes.size} UI nodes in ${NocaAccessibilityService.activePackage.value}."
+                    val pkg = svc.currentForegroundPackage()
+                    val nodes = svc.captureUiTree(40)
+                    "Read ${nodes.size} screen elements ($pkg)."
                 } else {
-                    "Accessibility service not enabled yet; observed app sandbox context."
+                    "Accessibility is not connected yet."
                 }
             }
 
-            AgentActionType.PLAN -> "Generated native Android controller execution plan."
+            AgentActionType.PLAN -> "Planned next step."
 
-            AgentActionType.APP_LAUNCH -> withContext(Dispatchers.Main) {
+            AgentActionType.APP_LAUNCH -> {
+                val beforePkg = NocaAccessibilityService.instance?.currentForegroundPackage()
+                    ?: NocaAccessibilityService.activePackage.value
                 val target = step.target ?: android.provider.Settings.ACTION_SETTINGS
-                NocaAccessibilityService.launchAppByNameOrPackage(ctx, target)
-                    .getOrElse { "Could not launch $target: ${it.message}" }
+                val launchResult = withContext(Dispatchers.Main) {
+                    NocaAccessibilityService.launchAppByNameOrPackage(ctx, target)
+                }
+                launchResult.fold(
+                    onSuccess = { msg ->
+                        if (NocaAccessibilityService.instance != null) {
+                            NocaAccessibilityService.waitForPackageChange(beforePkg, 2600L)
+                        } else {
+                            delay(900)
+                        }
+                        msg
+                    },
+                    onFailure = { "Couldn't open $target: ${it.message}" }
+                )
             }
 
             AgentActionType.GEMINI_HANDOFF -> withContext(Dispatchers.Main) {
@@ -555,27 +809,45 @@ class NocaViewModel(application: Application) : AndroidViewModel(application) {
             AgentActionType.UI_TAP -> {
                 val svc = NocaAccessibilityService.instance
                 if (svc == null) {
-                    "Enable NOCA Pocket Accessibility Service in Android Settings to dispatch live taps."
-                } else if (!step.target.isNullOrBlank() && svc.tapNodeByText(step.target)) {
-                    "Tapped \"${step.target}\" via AccessibilityService."
-                } else if (step.tapX != null && step.tapY != null && svc.dispatchTapGesture(step.tapX, step.tapY)) {
-                    "Tapped screen coordinates (${step.tapX.toInt()}, ${step.tapY.toInt()})."
+                    "Enable Accessibility in Android Settings so I can tap buttons."
                 } else {
-                    "Target \"${step.target ?: "element"}\" not found on current screen."
+                    val tapped = (!step.target.isNullOrBlank() && svc.tapNodeByText(step.target)) ||
+                        (step.tapX != null && step.tapY != null && svc.dispatchTapGesture(step.tapX, step.tapY))
+                    if (tapped) {
+                        delay(550)
+                        if (!step.target.isNullOrBlank()) {
+                            "Tapped \"${step.target}\"."
+                        } else {
+                            "Tapped screen."
+                        }
+                    } else {
+                        "Couldn't find \"${step.target ?: "that button"}\" on screen."
+                    }
                 }
             }
 
             AgentActionType.UI_TYPE -> {
                 val svc = NocaAccessibilityService.instance
                 val text = step.textInput ?: step.fileContent ?: ""
+                val shouldSubmit = step.target?.contains("search", ignoreCase = true) == true ||
+                    step.title.contains("search", ignoreCase = true)
                 if (svc == null) {
-                    "Enable NOCA Pocket Accessibility Service to type into apps."
+                    "Enable Accessibility to type into apps."
                 } else if (text.isBlank()) {
-                    "No text provided to enter."
-                } else if (svc.typeText(text, step.target)) {
-                    "Entered text into ${step.target ?: "active input field"}."
+                    "No text to type."
+                } else if (svc.typeText(text, step.target, submit = shouldSubmit)) {
+                    delay(450)
+                    "Typed \"$text\"."
+                } else if (svc.tapNodeByText(step.target ?: "Search")) {
+                    delay(550)
+                    if (svc.typeText(text, step.target, submit = shouldSubmit)) {
+                        delay(450)
+                        "Opened search and typed \"$text\"."
+                    } else {
+                        "Tapped search, but no text box opened."
+                    }
                 } else {
-                    "No editable field found on screen for typing."
+                    "No text box found on screen."
                 }
             }
 
@@ -583,25 +855,27 @@ class NocaViewModel(application: Application) : AndroidViewModel(application) {
                 val svc = NocaAccessibilityService.instance
                 val dir = step.target ?: "down"
                 if (svc != null && svc.scrollScreen(dir)) {
-                    "Scrolled screen $dir via touch gesture."
+                    delay(500)
+                    "Scrolled $dir."
                 } else {
-                    "Enable Accessibility Service to scroll ($dir)."
+                    "Enable Accessibility to scroll."
                 }
             }
 
             AgentActionType.WAIT -> {
                 val ms = step.target?.toLongOrNull()?.coerceIn(150L, 4000L) ?: 800L
                 delay(ms)
-                "Waited ${ms}ms for Android UI."
+                "Waited for screen."
             }
 
             AgentActionType.GLOBAL_NAV -> {
                 val svc = NocaAccessibilityService.instance
                 val target = step.target ?: "home"
                 if (svc != null && svc.navigateGlobal(target)) {
-                    "Dispatched Android global navigation: $target"
+                    delay(500)
+                    "Navigated $target."
                 } else {
-                    "Enable Accessibility Service to execute global navigation ($target)."
+                    "Enable Accessibility for system navigation."
                 }
             }
 
@@ -609,7 +883,7 @@ class NocaViewModel(application: Application) : AndroidViewModel(application) {
                 val target = step.target ?: "documents/output.txt"
                 val content = step.fileContent ?: step.detail
                 sandbox.writeSandboxedFile(target, content, policy).fold(
-                    onSuccess = { file -> "Wrote ${file.length()} bytes to ${file.relativeTo(sandbox.sandboxRoot).path}" },
+                    onSuccess = { file -> "Saved ${file.name}." },
                     onFailure = { err -> "Write blocked: ${err.message}" }
                 )
             }
@@ -619,7 +893,7 @@ class NocaViewModel(application: Application) : AndroidViewModel(application) {
                 res.output
             }
 
-            AgentActionType.RESPOND -> "Delivered execution summary."
+            AgentActionType.RESPOND -> "Done."
         }
     }
 }

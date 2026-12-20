@@ -608,6 +608,147 @@ export function buildStepsWithPolicy(rawSteps: RawStepSpec[], policy: OpenShellP
   });
 }
 
+export interface FuzzyAppMatch {
+  appId: AndroidAppId;
+  displayName: string;
+}
+
+const APP_FILLER_WORDS = new Set([
+  'the',
+  'my',
+  'a',
+  'an',
+  'app',
+  'application',
+  'program',
+  'please',
+  'now',
+  'for',
+  'me',
+  'on',
+  'phone',
+  'android',
+  'mobile',
+]);
+
+const APP_BRAND_PREFIXES = ['google', 'samsung', 'microsoft', 'android', 'apple'];
+
+const APP_ALIAS_GROUPS: Array<{ appId: AndroidAppId; displayName: string; aliases: string[] }> = [
+  {
+    appId: 'browser',
+    displayName: 'Chrome',
+    aliases: ['chrome', 'google chrome', 'browser', 'web browser', 'internet', 'web', 'firefox', 'brave', 'edge'],
+  },
+  {
+    appId: 'settings',
+    displayName: 'Settings',
+    aliases: ['settings', 'setting', 'preferences', 'prefs', 'system settings', 'phone settings'],
+  },
+  {
+    appId: 'notes',
+    displayName: 'Notes',
+    aliases: ['notes', 'note', 'notepad', 'keep', 'google keep', 'memo', 'memos'],
+  },
+  {
+    appId: 'files',
+    displayName: 'Files',
+    aliases: ['files', 'file manager', 'my files', 'storage', 'folders', 'explorer', 'documents'],
+  },
+  {
+    appId: 'terminal',
+    displayName: 'Terminal',
+    aliases: ['terminal', 'termux', 'shell', 'console', 'openshell', 'command line', 'cli'],
+  },
+  {
+    appId: 'gemini',
+    displayName: 'Gemini',
+    aliases: ['gemini', 'google gemini', 'bard', 'assistant'],
+  },
+  {
+    appId: 'home',
+    displayName: 'Home',
+    aliases: ['home', 'home screen', 'homescreen', 'launcher', 'desktop'],
+  },
+];
+
+function levenshteinDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  const prev = new Array<number>(b.length + 1);
+  const curr = new Array<number>(b.length + 1);
+  for (let j = 0; j <= b.length; j += 1) prev[j] = j;
+  for (let i = 1; i <= a.length; i += 1) {
+    curr[0] = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    for (let j = 0; j <= b.length; j += 1) prev[j] = curr[j];
+  }
+  return prev[b.length];
+}
+
+export function resolveFuzzyAppTarget(rawQuery: string): FuzzyAppMatch | null {
+  const cleanedTokens = rawQuery
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((token) => token.length > 0 && !APP_FILLER_WORDS.has(token));
+
+  if (cleanedTokens.length === 0) return null;
+
+  const fullCleaned = cleanedTokens.join(' ');
+  const withoutBrandTokens = cleanedTokens.filter((token) => !APP_BRAND_PREFIXES.includes(token));
+  const brandStripped = withoutBrandTokens.join(' ');
+  const candidates = Array.from(new Set([fullCleaned, brandStripped].filter(Boolean)));
+
+  // 1. Exact alias match
+  for (const candidate of candidates) {
+    for (const group of APP_ALIAS_GROUPS) {
+      if (group.aliases.includes(candidate)) {
+        return { appId: group.appId, displayName: group.displayName };
+      }
+    }
+  }
+
+  // 2. Token / substring containment match
+  for (const candidate of candidates) {
+    const candidateTokens = candidate.split(' ');
+    for (const group of APP_ALIAS_GROUPS) {
+      for (const alias of group.aliases) {
+        if (
+          candidateTokens.includes(alias) ||
+          (candidate.length >= 4 && alias.includes(candidate)) ||
+          (alias.length >= 4 && candidate.includes(alias))
+        ) {
+          return { appId: group.appId, displayName: group.displayName };
+        }
+      }
+    }
+  }
+
+  // 3. Fuzzy typo match (e.g. "crome" -> "chrome", "setings" -> "settings")
+  let bestMatch: FuzzyAppMatch | null = null;
+  let bestDist = Infinity;
+  for (const candidate of candidates) {
+    if (candidate.length < 4) continue;
+    for (const group of APP_ALIAS_GROUPS) {
+      for (const alias of group.aliases) {
+        if (alias.includes(' ')) continue;
+        const maxDist = alias.length >= 6 ? 2 : 1;
+        const dist = levenshteinDistance(candidate, alias);
+        if (dist <= maxDist && dist < bestDist) {
+          bestDist = dist;
+          bestMatch = { appId: group.appId, displayName: group.displayName };
+        }
+      }
+    }
+  }
+
+  return bestMatch;
+}
+
 export function planOfflineNocaTask(
   prompt: string,
   device: AndroidDeviceState,
@@ -809,55 +950,77 @@ export function planOfflineNocaTask(
       target: url,
       payload: { url },
     });
-    summaryParts.push(`requested browser navigation to ${url}`);
+    summaryParts.push(`opened ${url}`);
+  }
+
+  const openAppMatch = prompt.match(
+    /\b(?:open|launch|start|go to|pull up|bring up|switch to|show me|head to|load)\s+([^,.!?;\n]+?)(?:\s+and\s+|$)/i
+  );
+  if (openAppMatch && rawSteps.length === 1) {
+    const rawTarget = openAppMatch[1].trim();
+    const matched = resolveFuzzyAppTarget(rawTarget);
+    if (matched) {
+      rawSteps.push({
+        type: 'app_launch',
+        title: `Open ${matched.displayName}`,
+        detail: `Matched "${rawTarget}" to ${matched.displayName}.`,
+        target: matched.appId,
+      });
+      summaryParts.push(`opened ${matched.displayName}`);
+    }
   }
 
   if (rawSteps.length === 1) {
     aliasKey = attachmentName ? 'vision' : 'general';
     rawSteps.push({
       type: 'plan',
-      title: 'Synthesize local NOCA plan',
-      detail: 'Decompose request using cached on-device model weights with zero network dependency.',
+      title: 'Plan phone task',
+      detail: 'Decompose request into Android actions.',
     });
     if (attachmentName) {
       rawSteps.push({
         type: 'note_create',
         title: `Log visual analysis for ${attachmentName}`,
-        detail: 'Store grounded observation note locally inside Android Notes.',
+        detail: 'Save observation note inside Android Notes.',
         target: 'notes',
         payload: {
           title: `Visual Capture: ${attachmentName}`,
-          body: `Offline Qwen2.5-VL grounding completed for "${attachmentName}". Task prompt: ${prompt}`,
+          body: `Visual analysis saved for "${attachmentName}". Request: ${prompt}`,
         },
       });
-      summaryParts.push(`grounded "${attachmentName}" locally and logged observation note`);
+      summaryParts.push(`analyzed "${attachmentName}" and saved a note`);
     } else {
       rawSteps.push({
         type: 'shell_exec',
-        title: 'Check NOCA router & device state',
-        detail: 'Verify active on-device model routes and OpenShell policy status.',
+        title: 'Check phone status',
+        detail: 'Inspect active routes and device state.',
         command: 'noca router status',
       });
-      summaryParts.push('completed local NOCA reasoning and router check');
+      summaryParts.push('checked your device status');
     }
   }
 
   rawSteps.push({
     type: 'respond',
-    title: 'Return execution summary',
-    detail: 'Report completed controller actions and OpenShell policy verdicts.',
+    title: 'Reply to user',
+    detail: 'Confirm completed actions.',
   });
 
   const steps = buildStepsWithPolicy(rawSteps, policy, runId);
   const blockedCount = steps.filter((s) => s.policyDecision === 'blocked').length;
   const approvalCount = steps.filter((s) => s.policyDecision === 'requires_approval').length;
 
-  let finalResponse = `Executed locally on Android via NOCA Pocket: ${summaryParts.join(', ')}.`;
+  const summarySentence =
+    summaryParts.length > 0
+      ? summaryParts.join(', ').replace(/^[a-z]/, (c) => c.toUpperCase())
+      : 'Done';
+
+  let finalResponse = `${summarySentence}.`;
   if (approvalCount > 0) {
-    finalResponse += ` ${approvalCount} step(s) paused awaiting your OpenShell approval.`;
+    finalResponse += ` ${approvalCount} step${approvalCount > 1 ? 's need' : ' needs'} your approval first.`;
   }
   if (blockedCount > 0) {
-    finalResponse += ` ${blockedCount} step(s) blocked by active OpenShell sandbox policies.`;
+    finalResponse += ` ${blockedCount} step${blockedCount > 1 ? 's were' : ' was'} blocked by your safety rules.`;
   }
 
   return { steps, finalResponse, aliasKey };
@@ -889,11 +1052,16 @@ export function executeAgentStep(
       output = 'Generated deterministic Android controller action graph.';
       break;
     case 'app_launch': {
-      const app = (step.target as AndroidAppId) || 'home';
+      const rawTarget = String(step.target || 'home');
       const validApps: AndroidAppId[] = ['home', 'settings', 'files', 'terminal', 'notes', 'browser', 'gemini'];
-      const targetApp = validApps.includes(app) ? app : 'home';
+      const fuzzy = validApps.includes(rawTarget as AndroidAppId)
+        ? null
+        : resolveFuzzyAppTarget(rawTarget);
+      const targetApp: AndroidAppId = validApps.includes(rawTarget as AndroidAppId)
+        ? (rawTarget as AndroidAppId)
+        : (fuzzy?.appId ?? 'home');
       nextDevice.activeApp = targetApp;
-      nextDevice.lastNotification = `NOCA launched ${targetApp}`;
+      nextDevice.lastNotification = `Opened ${fuzzy?.displayName ?? targetApp}`;
       output = `Foreground app switched to "${targetApp}".`;
       break;
     }
