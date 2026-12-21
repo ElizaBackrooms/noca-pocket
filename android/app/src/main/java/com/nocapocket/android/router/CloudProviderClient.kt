@@ -18,17 +18,26 @@ data class CloudCatalogItem(
     val contextHint: String
 )
 
+data class CloudCallResult(
+    val text: String? = null,
+    val error: String? = null,
+    val httpCode: Int? = null
+) {
+    val isSuccess: Boolean get() = !text.isNullOrBlank()
+}
+
 /**
  * Native Android OkHttp client reading credentials strictly from the hardware-backed
  * Android Keystore SecureKeyVault (with BuildConfig fallback).
- * Supports NVIDIA Developer Program (NIM 1M), Google Gemini REST API (via x-goog-api-key header),
+ * Supports multimodal screen vision (JPEG base64) + structured diagnostics across
+ * NVIDIA Developer Program (NIM 1M), Google Gemini REST API (via x-goog-api-key header),
  * OpenAI, OpenRouter, Anthropic, and Custom HTTPS OpenAI-compatible endpoints.
  */
 class CloudProviderClient(private val vault: SecureKeyVault) {
 
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(35, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(40, TimeUnit.SECONDS)
         .followRedirects(false)
         .followSslRedirects(false)
         .build()
@@ -49,84 +58,147 @@ class CloudProviderClient(private val vault: SecureKeyVault) {
         provider: ModelProvider,
         modelId: String,
         prompt: String,
-        systemInstruction: String = DEFAULT_SYSTEM_INSTRUCTION
-    ): String? {
+        systemInstruction: String = DEFAULT_SYSTEM_INSTRUCTION,
+        screenshotBase64: String? = null
+    ): String? = callCloudProviderDetailed(
+        provider = provider,
+        modelId = modelId,
+        prompt = prompt,
+        systemInstruction = systemInstruction,
+        screenshotBase64 = screenshotBase64
+    ).text
+
+    fun callCloudProviderDetailed(
+        provider: ModelProvider,
+        modelId: String,
+        prompt: String,
+        systemInstruction: String = DEFAULT_SYSTEM_INSTRUCTION,
+        screenshotBase64: String? = null
+    ): CloudCallResult {
+        val allowVision = !screenshotBase64.isNullOrBlank() && supportsVision(provider, modelId)
+        val imagePayload = if (allowVision) screenshotBase64 else null
+
+        val primary = dispatchProviderCall(provider, modelId, prompt, systemInstruction, imagePayload)
+        if (!primary.isSuccess && imagePayload != null && primary.httpCode in setOf(400, 415, 422)) {
+            // Gracefully retry text-only if the remote model rejects image_url payloads
+            return dispatchProviderCall(provider, modelId, prompt, systemInstruction, null)
+        }
+        return primary
+    }
+
+    fun testVaultSlot(slot: VaultSecretSlot): CloudCallResult {
+        val (provider, modelId) = when (slot) {
+            VaultSecretSlot.NVIDIA -> ModelProvider.CLOUD_NVIDIA to "nvidia/nemotron-3.5-lightning"
+            VaultSecretSlot.GEMINI -> ModelProvider.CLOUD_GEMINI to "gemini-2.5-flash"
+            VaultSecretSlot.OPENAI -> ModelProvider.CLOUD_OPENAI to "gpt-4.1"
+            VaultSecretSlot.OPENROUTER -> ModelProvider.CLOUD_OPENROUTER to "openrouter/auto"
+            VaultSecretSlot.ANTHROPIC -> ModelProvider.CLOUD_ANTHROPIC to "claude-sonnet-4-20250514"
+            VaultSecretSlot.CUSTOM_URL, VaultSecretSlot.CUSTOM_KEY -> ModelProvider.CLOUD_CUSTOM to "default"
+        }
+        if (!isProviderConfigured(provider)) {
+            return CloudCallResult(error = "${slot.displayName} is not saved in the Vault yet.")
+        }
+        return callCloudProviderDetailed(
+            provider = provider,
+            modelId = modelId,
+            prompt = "Reply with OK.",
+            systemInstruction = "Reply with only the word OK."
+        )
+    }
+
+    private fun dispatchProviderCall(
+        provider: ModelProvider,
+        modelId: String,
+        prompt: String,
+        systemInstruction: String,
+        screenshotBase64: String?
+    ): CloudCallResult {
         return when (provider) {
             ModelProvider.CLOUD_NVIDIA -> {
                 val key = vault.getSecret(VaultSecretSlot.NVIDIA)
-                if (key.isBlank()) return null
+                if (key.isBlank()) return CloudCallResult(error = "NVIDIA API key is missing.")
                 callOpenAiCompatible(
                     endpointUrl = "https://integrate.api.nvidia.com/v1/chat/completions",
                     apiKey = key,
                     modelId = modelId.ifBlank { "nvidia/nemotron-3.5-lightning" },
                     prompt = prompt,
-                    systemInstruction = systemInstruction
+                    systemInstruction = systemInstruction,
+                    screenshotBase64 = screenshotBase64
                 )
             }
 
             ModelProvider.CLOUD_GEMINI -> {
                 val key = vault.getSecret(VaultSecretSlot.GEMINI)
-                if (key.isBlank()) return null
+                if (key.isBlank()) return CloudCallResult(error = "Gemini API key is missing.")
                 callGeminiRest(
                     apiKey = key,
                     modelId = if (modelId.isBlank() || modelId == "gemini-helium") "gemini-2.5-flash" else modelId,
                     prompt = prompt,
-                    systemInstruction = systemInstruction
+                    systemInstruction = systemInstruction,
+                    screenshotBase64 = screenshotBase64
                 )
             }
 
             ModelProvider.CLOUD_OPENAI -> {
                 val key = vault.getSecret(VaultSecretSlot.OPENAI)
-                if (key.isBlank()) return null
+                if (key.isBlank()) return CloudCallResult(error = "OpenAI API key is missing.")
                 callOpenAiCompatible(
                     endpointUrl = "https://api.openai.com/v1/chat/completions",
                     apiKey = key,
                     modelId = modelId.ifBlank { "gpt-4.1" },
                     prompt = prompt,
-                    systemInstruction = systemInstruction
+                    systemInstruction = systemInstruction,
+                    screenshotBase64 = screenshotBase64
                 )
             }
 
             ModelProvider.CLOUD_OPENROUTER -> {
                 val key = vault.getSecret(VaultSecretSlot.OPENROUTER)
-                if (key.isBlank()) return null
+                if (key.isBlank()) return CloudCallResult(error = "OpenRouter API key is missing.")
                 callOpenAiCompatible(
                     endpointUrl = "https://openrouter.ai/api/v1/chat/completions",
                     apiKey = key,
                     modelId = modelId.ifBlank { "openrouter/auto" },
                     prompt = prompt,
                     systemInstruction = systemInstruction,
-                    extraHeaders = mapOf("X-Title" to "NOCA Pocket Android")
+                    extraHeaders = mapOf("X-Title" to "NOCA Pocket Android"),
+                    screenshotBase64 = screenshotBase64
                 )
             }
 
             ModelProvider.CLOUD_CUSTOM -> {
                 val rawBase = vault.getSecret(VaultSecretSlot.CUSTOM_URL)
                 val key = vault.getSecret(VaultSecretSlot.CUSTOM_KEY)
-                if (rawBase.isBlank() || key.isBlank()) return null
-                val safeBase = SecureKeyVault.validateResolvedPublicUrl(rawBase).getOrNull() ?: return null
+                if (rawBase.isBlank() || key.isBlank()) {
+                    return CloudCallResult(error = "Custom endpoint URL and API key are required.")
+                }
+                val safeBase = SecureKeyVault.validateResolvedPublicUrl(rawBase).getOrElse {
+                    return CloudCallResult(error = it.message ?: "Custom endpoint URL failed validation.")
+                }
                 val endpoint = if (safeBase.endsWith("/chat/completions")) safeBase else "$safeBase/chat/completions"
                 callOpenAiCompatible(
                     endpointUrl = endpoint,
                     apiKey = key,
                     modelId = modelId.ifBlank { "default" },
                     prompt = prompt,
-                    systemInstruction = systemInstruction
+                    systemInstruction = systemInstruction,
+                    screenshotBase64 = screenshotBase64
                 )
             }
 
             ModelProvider.CLOUD_ANTHROPIC -> {
                 val key = vault.getSecret(VaultSecretSlot.ANTHROPIC)
-                if (key.isBlank()) return null
+                if (key.isBlank()) return CloudCallResult(error = "Anthropic API key is missing.")
                 callAnthropic(
                     apiKey = key,
                     modelId = modelId.ifBlank { "claude-sonnet-4-20250514" },
                     prompt = prompt,
-                    systemInstruction = systemInstruction
+                    systemInstruction = systemInstruction,
+                    screenshotBase64 = screenshotBase64
                 )
             }
 
-            else -> null
+            else -> CloudCallResult(error = "Unsupported cloud provider.")
         }
     }
 
@@ -174,10 +246,22 @@ class CloudProviderClient(private val vault: SecureKeyVault) {
         apiKey: String,
         modelId: String,
         prompt: String,
-        systemInstruction: String
-    ): String? {
+        systemInstruction: String,
+        screenshotBase64: String? = null
+    ): CloudCallResult {
         return try {
             val cleanModel = modelId.replace(Regex("[^A-Za-z0-9._-]"), "")
+            val userParts = JSONArray().apply {
+                put(JSONObject().apply { put("text", prompt) })
+                if (!screenshotBase64.isNullOrBlank()) {
+                    put(JSONObject().apply {
+                        put("inlineData", JSONObject().apply {
+                            put("mimeType", "image/jpeg")
+                            put("data", screenshotBase64)
+                        })
+                    })
+                }
+            }
             val payload = JSONObject().apply {
                 put("systemInstruction", JSONObject().apply {
                     put("parts", JSONArray().apply {
@@ -187,9 +271,7 @@ class CloudProviderClient(private val vault: SecureKeyVault) {
                 put("contents", JSONArray().apply {
                     put(JSONObject().apply {
                         put("role", "user")
-                        put("parts", JSONArray().apply {
-                            put(JSONObject().apply { put("text", prompt) })
-                        })
+                        put("parts", userParts)
                     })
                 })
             }
@@ -202,18 +284,29 @@ class CloudProviderClient(private val vault: SecureKeyVault) {
                 .build()
 
             httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val json = JSONObject(resp.body?.string().orEmpty())
-                json.optJSONArray("candidates")
+                val rawBody = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return CloudCallResult(
+                        error = formatHttpError("Gemini", resp.code, rawBody),
+                        httpCode = resp.code
+                    )
+                }
+                val json = JSONObject(rawBody)
+                val text = json.optJSONArray("candidates")
                     ?.optJSONObject(0)
                     ?.optJSONObject("content")
                     ?.optJSONArray("parts")
                     ?.optJSONObject(0)
                     ?.optString("text")
                     ?.takeIf { it.isNotBlank() }
+                if (text != null) {
+                    CloudCallResult(text = text, httpCode = resp.code)
+                } else {
+                    CloudCallResult(error = "Gemini returned an empty response.", httpCode = resp.code)
+                }
             }
-        } catch (_: Exception) {
-            null
+        } catch (e: Exception) {
+            CloudCallResult(error = "Gemini connection failed: ${e.message ?: "network error"}")
         }
     }
 
@@ -223,9 +316,27 @@ class CloudProviderClient(private val vault: SecureKeyVault) {
         modelId: String,
         prompt: String,
         systemInstruction: String,
-        extraHeaders: Map<String, String> = emptyMap()
-    ): String? {
+        extraHeaders: Map<String, String> = emptyMap(),
+        screenshotBase64: String? = null
+    ): CloudCallResult {
         return try {
+            val userContent: Any = if (!screenshotBase64.isNullOrBlank()) {
+                JSONArray().apply {
+                    put(JSONObject().apply {
+                        put("type", "text")
+                        put("text", prompt)
+                    })
+                    put(JSONObject().apply {
+                        put("type", "image_url")
+                        put("image_url", JSONObject().apply {
+                            put("url", "data:image/jpeg;base64,$screenshotBase64")
+                        })
+                    })
+                }
+            } else {
+                prompt
+            }
+
             val payload = JSONObject().apply {
                 put("model", modelId)
                 put("temperature", 0.15)
@@ -237,7 +348,7 @@ class CloudProviderClient(private val vault: SecureKeyVault) {
                     })
                     put(JSONObject().apply {
                         put("role", "user")
-                        put("content", prompt)
+                        put("content", userContent)
                     })
                 })
             }
@@ -250,16 +361,27 @@ class CloudProviderClient(private val vault: SecureKeyVault) {
             extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
 
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val json = JSONObject(resp.body?.string().orEmpty())
-                json.optJSONArray("choices")
+                val rawBody = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return CloudCallResult(
+                        error = formatHttpError("Cloud API", resp.code, rawBody),
+                        httpCode = resp.code
+                    )
+                }
+                val json = JSONObject(rawBody)
+                val text = json.optJSONArray("choices")
                     ?.optJSONObject(0)
                     ?.optJSONObject("message")
                     ?.optString("content")
                     ?.takeIf { it.isNotBlank() }
+                if (text != null) {
+                    CloudCallResult(text = text, httpCode = resp.code)
+                } else {
+                    CloudCallResult(error = "Model returned an empty response.", httpCode = resp.code)
+                }
             }
-        } catch (_: Exception) {
-            null
+        } catch (e: Exception) {
+            CloudCallResult(error = "Cloud connection failed: ${e.message ?: "network error"}")
         }
     }
 
@@ -267,9 +389,29 @@ class CloudProviderClient(private val vault: SecureKeyVault) {
         apiKey: String,
         modelId: String,
         prompt: String,
-        systemInstruction: String
-    ): String? {
+        systemInstruction: String,
+        screenshotBase64: String? = null
+    ): CloudCallResult {
         return try {
+            val userContent: Any = if (!screenshotBase64.isNullOrBlank()) {
+                JSONArray().apply {
+                    put(JSONObject().apply {
+                        put("type", "image")
+                        put("source", JSONObject().apply {
+                            put("type", "base64")
+                            put("media_type", "image/jpeg")
+                            put("data", screenshotBase64)
+                        })
+                    })
+                    put(JSONObject().apply {
+                        put("type", "text")
+                        put("text", prompt)
+                    })
+                }
+            } else {
+                prompt
+            }
+
             val payload = JSONObject().apply {
                 put("model", modelId)
                 put("max_tokens", 1200)
@@ -277,7 +419,7 @@ class CloudProviderClient(private val vault: SecureKeyVault) {
                 put("messages", JSONArray().apply {
                     put(JSONObject().apply {
                         put("role", "user")
-                        put("content", prompt)
+                        put("content", userContent)
                     })
                 })
             }
@@ -290,20 +432,59 @@ class CloudProviderClient(private val vault: SecureKeyVault) {
                 .build()
 
             httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val json = JSONObject(resp.body?.string().orEmpty())
-                json.optJSONArray("content")
+                val rawBody = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return CloudCallResult(
+                        error = formatHttpError("Anthropic", resp.code, rawBody),
+                        httpCode = resp.code
+                    )
+                }
+                val json = JSONObject(rawBody)
+                val text = json.optJSONArray("content")
                     ?.optJSONObject(0)
                     ?.optString("text")
                     ?.takeIf { it.isNotBlank() }
+                if (text != null) {
+                    CloudCallResult(text = text, httpCode = resp.code)
+                } else {
+                    CloudCallResult(error = "Anthropic returned an empty response.", httpCode = resp.code)
+                }
             }
-        } catch (_: Exception) {
-            null
+        } catch (e: Exception) {
+            CloudCallResult(error = "Anthropic connection failed: ${e.message ?: "network error"}")
         }
     }
 
     companion object {
         const val DEFAULT_SYSTEM_INSTRUCTION =
             "You are NOCA Pocket running natively on Android with OpenShell Sandbox governance. Reply concisely."
+
+        fun supportsVision(provider: ModelProvider, modelId: String): Boolean {
+            val lower = modelId.lowercase()
+            return when (provider) {
+                ModelProvider.CLOUD_GEMINI -> true
+                ModelProvider.CLOUD_OPENAI -> true
+                ModelProvider.CLOUD_ANTHROPIC -> true
+                ModelProvider.CLOUD_OPENROUTER -> true
+                ModelProvider.CLOUD_NVIDIA -> lower.contains("llama-4") || lower.contains("vision") || lower.contains("vl")
+                else -> false
+            }
+        }
+
+        fun formatHttpError(providerLabel: String, code: Int, rawBody: String): String {
+            val detail = runCatching {
+                val obj = JSONObject(rawBody)
+                obj.optJSONObject("error")?.optString("message")
+                    ?: obj.optString("detail")
+                    ?: obj.optString("message")
+            }.getOrNull()?.take(140).orEmpty()
+
+            return when (code) {
+                401, 403 -> "$providerLabel rejected the API key (HTTP $code). Double-check it in the Router Vault."
+                404 -> "$providerLabel model not found (HTTP 404). Try switching models in the Router tab."
+                429 -> "$providerLabel rate limit reached (HTTP 429). Wait a moment and try again."
+                else -> if (detail.isNotBlank()) "$providerLabel error ($code): $detail" else "$providerLabel error (HTTP $code)."
+            }
+        }
     }
 }

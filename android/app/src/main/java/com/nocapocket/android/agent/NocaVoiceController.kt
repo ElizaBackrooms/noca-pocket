@@ -41,6 +41,9 @@ class NocaVoiceController(context: Context) {
 
     private var onFinalResultCallback: ((String) -> Unit)? = null
     private var onSpeechFinishedCallback: (() -> Unit)? = null
+    private var onSilenceOrNoMatchCallback: (() -> Unit)? = null
+    private var onTransientErrorCallback: ((Int) -> Unit)? = null
+    private var speechWatchdogRunnable: Runnable? = null
     private var lastPartialText: String = ""
 
     private val _voicePhase = MutableStateFlow(VoicePhase.IDLE)
@@ -67,7 +70,6 @@ class NocaVoiceController(context: Context) {
                 speaker?.setSpeechRate(1.03f)
                 speaker?.setPitch(1.0f)
 
-                // Pick highest-quality local voice matching the user's locale if available
                 runCatching {
                     val preferred = speaker?.voices
                         ?.filter { v ->
@@ -88,35 +90,37 @@ class NocaVoiceController(context: Context) {
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        _isSpeaking.value = false
-                        if (_voicePhase.value == VoicePhase.SPEAKING) {
-                            _voicePhase.value = VoicePhase.IDLE
-                        }
-                        val cb = onSpeechFinishedCallback
-                        onSpeechFinishedCallback = null
-                        if (cb != null) {
-                            mainHandler.post { cb() }
-                        }
+                        completeSpeechCallback()
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        _isSpeaking.value = false
-                        if (_voicePhase.value == VoicePhase.SPEAKING) {
-                            _voicePhase.value = VoicePhase.IDLE
-                        }
-                        onSpeechFinishedCallback = null
+                        completeSpeechCallback()
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
-                        _isSpeaking.value = false
-                        if (_voicePhase.value == VoicePhase.SPEAKING) {
-                            _voicePhase.value = VoicePhase.IDLE
-                        }
-                        onSpeechFinishedCallback = null
+                        completeSpeechCallback()
                     }
                 })
             }
+        }
+    }
+
+    private fun cancelSpeechWatchdog() {
+        speechWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        speechWatchdogRunnable = null
+    }
+
+    private fun completeSpeechCallback() {
+        cancelSpeechWatchdog()
+        _isSpeaking.value = false
+        if (_voicePhase.value == VoicePhase.SPEAKING) {
+            _voicePhase.value = VoicePhase.IDLE
+        }
+        val cb = onSpeechFinishedCallback
+        onSpeechFinishedCallback = null
+        if (cb != null) {
+            mainHandler.post { cb() }
         }
     }
 
@@ -143,11 +147,10 @@ class NocaVoiceController(context: Context) {
         }
     }
 
-    private var onSilenceOrNoMatchCallback: (() -> Unit)? = null
-
     fun startInlineListening(
         preferOffline: Boolean = false,
         onSilenceOrNoMatch: (() -> Unit)? = null,
+        onTransientError: ((Int) -> Unit)? = null,
         onFinalResult: (String) -> Unit
     ): Boolean {
         if (!isInlineRecognitionAvailable()) {
@@ -163,6 +166,7 @@ class NocaVoiceController(context: Context) {
         lastPartialText = ""
         onFinalResultCallback = onFinalResult
         onSilenceOrNoMatchCallback = onSilenceOrNoMatch
+        onTransientErrorCallback = onTransientError
 
         mainHandler.post {
             destroyRecognizerLocked()
@@ -210,6 +214,7 @@ class NocaVoiceController(context: Context) {
                         val cb = onFinalResultCallback
                         onFinalResultCallback = null
                         onSilenceOrNoMatchCallback = null
+                        onTransientErrorCallback = null
                         cb?.invoke(fallbackPartial)
                         return
                     }
@@ -219,13 +224,31 @@ class NocaVoiceController(context: Context) {
                         if (silenceCb != null) {
                             onFinalResultCallback = null
                             onSilenceOrNoMatchCallback = null
+                            onTransientErrorCallback = null
                             silenceCb.invoke()
+                            return
+                        }
+                    }
+
+                    val isTransient = error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                        error == SpeechRecognizer.ERROR_CLIENT ||
+                        error == SpeechRecognizer.ERROR_AUDIO ||
+                        error == SpeechRecognizer.ERROR_NETWORK ||
+                        error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
+                    if (isTransient) {
+                        val transientCb = onTransientErrorCallback
+                        if (transientCb != null) {
+                            onFinalResultCallback = null
+                            onSilenceOrNoMatchCallback = null
+                            onTransientErrorCallback = null
+                            transientCb.invoke(error)
                             return
                         }
                     }
 
                     onFinalResultCallback = null
                     onSilenceOrNoMatchCallback = null
+                    onTransientErrorCallback = null
                     _voiceError.value = mapAndroidSpeechError(error)
                 }
 
@@ -241,6 +264,7 @@ class NocaVoiceController(context: Context) {
                     val silenceCb = onSilenceOrNoMatchCallback
                     onFinalResultCallback = null
                     onSilenceOrNoMatchCallback = null
+                    onTransientErrorCallback = null
                     if (spoken.isNotEmpty()) {
                         cb?.invoke(spoken)
                     } else {
@@ -281,6 +305,7 @@ class NocaVoiceController(context: Context) {
         val cb = if (commitPartialIfPresent) onFinalResultCallback else null
         onFinalResultCallback = null
         onSilenceOrNoMatchCallback = null
+        onTransientErrorCallback = null
         lastPartialText = ""
         _partialTranscript.value = ""
         _rmsLevel.value = 0f
@@ -317,20 +342,29 @@ class NocaVoiceController(context: Context) {
             onFinished?.invoke()
             return
         }
+        cancelSpeechWatchdog()
         onSpeechFinishedCallback = onFinished
         _isSpeaking.value = true
         _voicePhase.value = VoicePhase.SPEAKING
         val utteranceId = "noca-reply-${System.currentTimeMillis()}"
         val status = speaker?.speak(normalized, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         if (status != TextToSpeech.SUCCESS) {
+            cancelSpeechWatchdog()
             _isSpeaking.value = false
             _voicePhase.value = VoicePhase.IDLE
             onSpeechFinishedCallback = null
             onFinished?.invoke()
+            return
         }
+        // Watchdog guarantees Live Call always resumes even if another app steals audio focus
+        val estimatedMs = (normalized.length * 75L).coerceIn(3200L, 18000L)
+        val watchdog = Runnable { completeSpeechCallback() }
+        speechWatchdogRunnable = watchdog
+        mainHandler.postDelayed(watchdog, estimatedMs)
     }
 
     fun stopSpeaking() {
+        cancelSpeechWatchdog()
         onSpeechFinishedCallback = null
         speaker?.stop()
         _isSpeaking.value = false

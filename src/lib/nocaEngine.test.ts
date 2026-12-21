@@ -380,4 +380,43 @@ test('planOfflineNocaTask handles casual app launch phrases and returns clean na
   assert.equal(/nemotron|openshell|noca pocket|model/i.test(result.finalResponse), false);
 });
 
+test('planOfflineNocaTask and executeAgentStep handle full-device flashlight, volume, timer, and alarm controls', () => {
+  const torchPlan = planOfflineNocaTask(
+    'turn on flashlight and set a 5 minute timer',
+    DEFAULT_ANDROID_DEVICE,
+    DEFAULT_SANDBOX_FILES,
+    DEFAULT_OPENSHELL_POLICY,
+    'run-hw-1'
+  );
+  let dev = DEFAULT_ANDROID_DEVICE;
+  let files = DEFAULT_SANDBOX_FILES;
+  for (const step of torchPlan.steps) {
+    if (step.policyDecision === 'allowed') {
+      const res = executeAgentStep(step, dev, files, DEFAULT_ROUTER_ALIASES, DEFAULT_MODELS, DEFAULT_OPENSHELL_POLICY);
+      dev = res.device;
+      files = res.files;
+    }
+  }
+  assert.equal(dev.flashlight, true);
+  assert.equal(dev.activeTimerLabel, '5 minute');
+
+  const alarmPlan = planOfflineNocaTask(
+    'mute phone and set alarm for 7:30 am',
+    dev,
+    files,
+    DEFAULT_OPENSHELL_POLICY,
+    'run-hw-2'
+  );
+  for (const step of alarmPlan.steps) {
+    if (step.policyDecision === 'allowed') {
+      const res = executeAgentStep(step, dev, files, DEFAULT_ROUTER_ALIASES, DEFAULT_MODELS, DEFAULT_OPENSHELL_POLICY);
+      dev = res.device;
+      files = res.files;
+    }
+  }
+  assert.equal(dev.volumeLevel, 0);
+  assert.equal(dev.activeAlarmLabel, '7:30 am');
+});
+
+
 

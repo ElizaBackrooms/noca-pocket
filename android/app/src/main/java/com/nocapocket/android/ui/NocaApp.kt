@@ -182,6 +182,7 @@ fun NocaApp(
                 onSaveEndpoints = viewModel::updateEndpoints,
                 onImportGguf = viewModel::importGgufFromUri,
                 onSaveVaultSecret = viewModel::saveVaultSecret,
+                onTestVaultSlot = viewModel::testVaultSlot,
                 onClearVaultSecret = viewModel::clearVaultSecret,
                 onWipeVault = viewModel::wipeAllVaultSecrets
             )
@@ -261,10 +262,12 @@ private fun AgentTab(
         }
     }
 
-    val micPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
+    val permissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (micGranted) {
             launchCallOrFallback()
         } else {
             runCatching { fallbackVoiceLauncher.launch(onBuildVoiceIntent()) }
@@ -276,10 +279,20 @@ private fun AgentTab(
             context,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
-        if (hasMic) {
+        val needsNotif = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+
+        if (hasMic && !needsNotif) {
             launchCallOrFallback()
         } else {
-            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            val requestList = buildList {
+                if (!hasMic) add(Manifest.permission.RECORD_AUDIO)
+                if (needsNotif) add(Manifest.permission.POST_NOTIFICATIONS)
+            }.toTypedArray()
+            permissionsLauncher.launch(requestList)
         }
     }
 
@@ -405,9 +418,9 @@ private fun AgentTab(
                             Text(
                                 text = when {
                                     !state.isLiveCallActive ->
-                                        "Tap Start Call to talk back and forth continuously — doesn't stop after one task."
+                                        "Tap Start Call to talk continuously across apps. A floating pill stays on top of Chrome, YouTube, or any app you open."
                                     voicePhase == VoicePhase.LISTENING ->
-                                        "Listening… just speak naturally, or say \"hang up\" to end."
+                                        "Listening across apps… say \"hang up\" to end."
                                     voicePhase == VoicePhase.THINKING ->
                                         "Working on it…"
                                     voicePhase == VoicePhase.SPEAKING ->
@@ -637,6 +650,7 @@ private fun RouterTab(
     onSaveEndpoints: (String, String, String) -> Unit,
     onImportGguf: (android.net.Uri) -> Unit,
     onSaveVaultSecret: (VaultSecretSlot, String) -> Unit,
+    onTestVaultSlot: (VaultSecretSlot) -> Unit,
     onClearVaultSecret: (VaultSecretSlot) -> Unit,
     onWipeVault: () -> Unit
 ) {
@@ -695,6 +709,11 @@ private fun RouterTab(
                                     secretDraft = ""
                                 }) {
                                     Text(if (selectedSlot == status.slot) "Editing" else "Set")
+                                }
+                                if (status.configured && status.slot != VaultSecretSlot.CUSTOM_URL) {
+                                    OutlinedButton(onClick = { onTestVaultSlot(status.slot) }) {
+                                        Text("Test")
+                                    }
                                 }
                                 if (status.configured && status.sourceLabel.contains("Vault")) {
                                     OutlinedButton(onClick = { onClearVaultSecret(status.slot) }) {

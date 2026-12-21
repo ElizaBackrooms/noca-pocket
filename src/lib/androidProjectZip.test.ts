@@ -16,16 +16,29 @@ test('collectAndroidProjectFiles discovers all core native Android Kotlin and Gr
   assert.ok(paths.includes('app/src/main/AndroidManifest.xml'));
   assert.ok(paths.includes('app/src/main/java/com/nocapocket/android/MainActivity.kt'));
   assert.ok(paths.includes('app/src/main/java/com/nocapocket/android/agent/NocaAccessibilityService.kt'));
+  assert.ok(paths.includes('app/src/main/java/com/nocapocket/android/agent/NocaAgentCoordinator.kt'));
+  assert.ok(paths.includes('app/src/main/java/com/nocapocket/android/agent/NocaLiveAgentService.kt'));
+  assert.ok(paths.includes('app/src/main/java/com/nocapocket/android/agent/NocaOverlayController.kt'));
+  assert.ok(paths.includes('app/src/main/java/com/nocapocket/android/agent/NocaDeviceActions.kt'));
   assert.ok(paths.includes('app/src/main/java/com/nocapocket/android/agent/NocaVoiceController.kt'));
   assert.ok(paths.includes('app/src/main/java/com/nocapocket/android/agent/GeminiAppBridge.kt'));
   assert.ok(paths.includes('app/src/main/java/com/nocapocket/android/sandbox/OpenShellSandbox.kt'));
   assert.ok(paths.includes('app/src/main/java/com/nocapocket/android/router/NocaModelRouter.kt'));
   assert.ok(paths.includes('app/src/main/java/com/nocapocket/android/router/CloudProviderClient.kt'));
   assert.ok(paths.includes('app/src/main/java/com/nocapocket/android/security/SecureKeyVault.kt'));
+  assert.ok(paths.includes('app/src/test/java/com/nocapocket/android/NocaCoreTest.kt'));
   assert.ok(paths.includes('app/src/main/res/xml/data_extraction_rules.xml'));
   assert.ok(paths.includes('app/src/main/res/xml/backup_rules.xml'));
   assert.ok(paths.includes('.github/workflows/build-apk.yml'));
   assert.ok(paths.includes('local.properties.example'));
+
+  const byPath = new Map(files.map((f) => [f.relativePath, f.content]));
+  assert.ok(byPath.get('app/build.gradle.kts')?.includes('versionCode = 5'));
+  assert.ok(byPath.get('app/build.gradle.kts')?.includes('versionName = "1.5.0"'));
+  assert.ok(byPath.get('app/src/main/java/com/nocapocket/android/model/NocaModels.kt')?.includes('NetworkPolicyMode.CLOUD_ALLOWLIST'));
+  assert.ok(byPath.get('app/src/main/res/xml/noca_accessibility_service.xml')?.includes('android:canTakeScreenshot="true"'));
+  assert.ok(byPath.get('app/src/main/java/com/nocapocket/android/agent/NocaAccessibilityService.kt')?.includes('captureScreenBase64'));
+  assert.ok(byPath.get('.github/workflows/build-apk.yml')?.includes('testDebugUnitTest'));
 });
 
 test('collectAndroidProjectFiles excludes local.properties, keystores, .env files, and symlinks', () => {

@@ -4,8 +4,12 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
 
     <!-- Android 11+ package visibility for connecting directly to Google Gemini app and speech services -->
     <queries>
@@ -62,6 +66,13 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/noca_accessibility_service" />
         </service>
+
+        <!-- Persistent Foreground Service keeping Live Call & multi-app agent control alive -->
+        <service
+            android:name=".agent.NocaLiveAgentService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="microphone|dataSync" />
 
     </application>
 </manifest>

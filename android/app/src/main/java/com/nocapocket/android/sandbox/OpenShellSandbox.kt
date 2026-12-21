@@ -50,6 +50,7 @@ class OpenShellSandbox(context: Context) {
             }
 
             AgentActionType.UI_TAP,
+            AgentActionType.UI_LONG_PRESS,
             AgentActionType.UI_TYPE,
             AgentActionType.UI_SCROLL,
             AgentActionType.WAIT,
@@ -64,14 +65,21 @@ class OpenShellSandbox(context: Context) {
                 }
             }
 
-            AgentActionType.APP_LAUNCH, AgentActionType.GEMINI_HANDOFF -> {
+            AgentActionType.APP_LAUNCH,
+            AgentActionType.GEMINI_HANDOFF,
+            AgentActionType.DEVICE_CONTROL,
+            AgentActionType.OPEN_URL,
+            AgentActionType.SET_ALARM,
+            AgentActionType.SET_TIMER,
+            AgentActionType.SEND_SMS,
+            AgentActionType.DIAL_PHONE -> {
                 if (!policy.allowAppIntents) {
                     PolicyEvaluation(
                         PolicyDecision.BLOCKED,
-                        "Blocked by OpenShell: App Intent launcher & Gemini handoff are disabled."
+                        "Blocked by OpenShell: Android device actions and app intents are disabled."
                     )
                 } else {
-                    PolicyEvaluation(PolicyDecision.ALLOWED, "Android App Intent / Gemini handoff permitted.")
+                    PolicyEvaluation(PolicyDecision.ALLOWED, "Android device action permitted.")
                 }
             }
 

@@ -53,11 +53,18 @@ enum class AgentActionType {
     OBSERVE,
     PLAN,
     UI_TAP,
+    UI_LONG_PRESS,
     UI_TYPE,
     UI_SCROLL,
     WAIT,
     APP_LAUNCH,
     GEMINI_HANDOFF,
+    DEVICE_CONTROL,
+    OPEN_URL,
+    SET_ALARM,
+    SET_TIMER,
+    SEND_SMS,
+    DIAL_PHONE,
     SHELL_EXEC,
     FILE_WRITE,
     GLOBAL_NAV,
@@ -90,7 +97,7 @@ data class RouterAliases(
 
 @Serializable
 data class OpenShellPolicy(
-    val networkMode: NetworkPolicyMode = NetworkPolicyMode.LOCAL_LAN,
+    val networkMode: NetworkPolicyMode = NetworkPolicyMode.CLOUD_ALLOWLIST,
     val allowUiAutomation: Boolean = true,
     val allowShellExec: Boolean = true,
     val allowAppIntents: Boolean = true,
@@ -143,5 +150,8 @@ data class UiNodeSummary(
     val editable: Boolean,
     val bounds: String,
     val centerX: Int,
-    val centerY: Int
+    val centerY: Int,
+    val scrollable: Boolean = false,
+    val checked: Boolean? = null,
+    val focused: Boolean = false
 )

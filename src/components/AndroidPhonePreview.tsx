@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
 import {
+  AlarmClock,
   BatteryCharging,
   ExternalLink,
   FileText,
+  Flashlight,
   FolderOpen,
   Globe,
   Home,
@@ -12,6 +14,8 @@ import {
   Sparkles,
   Sun,
   Terminal,
+  Timer,
+  Volume2,
   Wifi,
   WifiOff,
 } from 'lucide-react';
@@ -21,10 +25,12 @@ interface AndroidPhonePreviewProps {
   device: AndroidDeviceState;
   files: SandboxFile[];
   onSwitchApp: (app: AndroidAppId) => void;
-  onToggleSetting: (setting: 'batterySaver' | 'wifiEnabled' | 'airplaneMode') => void;
+  onToggleSetting: (setting: 'batterySaver' | 'wifiEnabled' | 'airplaneMode' | 'flashlight') => void;
   onChangeBrightness: (value: number) => void;
   onGeminiHandoff?: (prompt: string) => void;
   isExecuting?: boolean;
+  isLiveCallActive?: boolean;
+  callDurationLabel?: string;
 }
 
 const APP_TILES: { id: AndroidAppId; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -44,6 +50,8 @@ export const AndroidPhonePreview: React.FC<AndroidPhonePreviewProps> = ({
   onChangeBrightness,
   onGeminiHandoff,
   isExecuting = false,
+  isLiveCallActive = false,
+  callDurationLabel = '00:00',
 }) => {
   const [geminiPromptDraft, setGeminiPromptDraft] = useState('');
   const handoffs = device.geminiHandoffs ?? [];
@@ -86,6 +94,9 @@ export const AndroidPhonePreview: React.FC<AndroidPhonePreviewProps> = ({
         <div className="flex items-center justify-between px-4 py-2 text-[11px] font-mono tabular-nums text-[#D4CCB9] bg-[#2C2822]">
           <span>12:46</span>
           <div className="flex items-center gap-2">
+            {device.flashlight && (
+              <Flashlight className="w-3.5 h-3.5 text-[#E5C98E]" aria-label="Flashlight On" />
+            )}
             {device.airplaneMode ? (
               <Plane className="w-3.5 h-3.5 text-[#E5C98E]" aria-label="Airplane Mode On" />
             ) : device.wifiEnabled ? (
@@ -105,8 +116,20 @@ export const AndroidPhonePreview: React.FC<AndroidPhonePreviewProps> = ({
 
         {/* Android Viewport Screen */}
         <div className="min-h-[340px] max-h-[390px] overflow-y-auto bg-[#F7F3EA] dark:bg-[#1A1815] text-[#2B2721] dark:text-[#F3EDE2] p-3.5 flex flex-col justify-between">
+          {isLiveCallActive && (
+            <div className="mb-2.5 rounded-full border border-[#C7BFA9] dark:border-[#453E35] bg-[#FCF9F2] dark:bg-[#26221D] px-3 py-1.5 flex items-center justify-between gap-2 shadow-xs">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#2B2721] dark:text-[#F3EDE2] truncate">
+                <span className="w-2 h-2 rounded-full bg-[#526B53] animate-pulse shrink-0" />
+                Live Call · {callDurationLabel}
+              </span>
+              <span className="text-[10px] font-medium text-[#526B53] dark:text-[#A7C79E] shrink-0">
+                Active over apps
+              </span>
+            </div>
+          )}
+
           {device.activeApp === 'home' && (
-            <div className="space-y-4">
+            <div className="space-y-3.5">
               <div className="rounded-xl bg-[#FCF9F2] dark:bg-[#221F1B] border border-[#E5DEC9] dark:border-[#332E28] p-3">
                 <p className="text-[11px] font-medium text-[#726A5D] dark:text-[#9C9385]">
                   Last controller event
@@ -114,6 +137,22 @@ export const AndroidPhonePreview: React.FC<AndroidPhonePreviewProps> = ({
                 <p className="text-xs font-medium text-[#2B2721] dark:text-[#F3EDE2] mt-1 leading-relaxed">
                   {device.lastNotification}
                 </p>
+                {(device.activeTimerLabel || device.activeAlarmLabel) && (
+                  <div className="mt-2 pt-2 border-t border-[#EDE7D7] dark:border-[#2C2722] flex flex-wrap gap-2 text-[10px] font-mono text-[#486349] dark:text-[#A7C79E]">
+                    {device.activeTimerLabel && (
+                      <span className="inline-flex items-center gap-1">
+                        <Timer className="w-3 h-3" aria-hidden="true" />
+                        Timer: {device.activeTimerLabel}
+                      </span>
+                    )}
+                    {device.activeAlarmLabel && (
+                      <span className="inline-flex items-center gap-1">
+                        <AlarmClock className="w-3 h-3" aria-hidden="true" />
+                        Alarm: {device.activeAlarmLabel}
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-3 gap-2.5">
@@ -224,6 +263,7 @@ export const AndroidPhonePreview: React.FC<AndroidPhonePreviewProps> = ({
                   { key: 'batterySaver' as const, label: 'Battery Saver', value: device.batterySaver },
                   { key: 'wifiEnabled' as const, label: 'Wi-Fi', value: device.wifiEnabled },
                   { key: 'airplaneMode' as const, label: 'Airplane Mode', value: device.airplaneMode },
+                  { key: 'flashlight' as const, label: 'Flashlight', value: Boolean(device.flashlight) },
                 ].map((item) => (
                   <div key={item.key} className="flex items-center justify-between px-3 py-2.5">
                     <span className="text-xs font-medium">{item.label}</span>
@@ -261,6 +301,14 @@ export const AndroidPhonePreview: React.FC<AndroidPhonePreviewProps> = ({
                     onChange={(e) => onChangeBrightness(Number(e.target.value))}
                     className="w-full accent-[#526B53] cursor-pointer"
                   />
+                </div>
+
+                <div className="px-3 py-2 flex items-center justify-between text-xs text-[#5B5449] dark:text-[#B6AEA0]">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-[#2B2721] dark:text-[#F3EDE2]">
+                    <Volume2 className="w-3.5 h-3.5 text-[#726A5D]" aria-hidden="true" />
+                    Media Volume
+                  </span>
+                  <span className="font-mono tabular-nums text-[11px]">{device.volumeLevel ?? 65}%</span>
                 </div>
               </div>
             </div>

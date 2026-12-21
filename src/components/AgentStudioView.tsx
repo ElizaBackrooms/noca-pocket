@@ -63,7 +63,7 @@ interface AgentStudioViewProps {
   onRejectStep: (runId: string, stepId: string) => void;
   onClearRuns: () => void;
   onSwitchApp: (app: AndroidAppId) => void;
-  onToggleSetting: (setting: 'batterySaver' | 'wifiEnabled' | 'airplaneMode') => void;
+  onToggleSetting: (setting: 'batterySaver' | 'wifiEnabled' | 'airplaneMode' | 'flashlight') => void;
   onChangeBrightness: (value: number) => void;
   showMobileDeviceSheet: boolean;
   onCloseMobileDeviceSheet: () => void;
@@ -517,15 +517,18 @@ export const AgentStudioView: React.FC<AgentStudioViewProps> = ({
                   accept="image/png,image/jpeg,image/webp,image/gif"
                   id="noca-screenshot-input"
                   onChange={handleFileChange}
-                  className="sr-only"
+                  hidden
+                  tabIndex={-1}
+                  aria-hidden="true"
                 />
-                <label
-                  htmlFor="noca-screenshot-input"
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
                   className="inline-flex items-center gap-2 min-h-[44px] px-3.5 py-2 rounded-xl border border-[#DFD7C5] dark:border-[#3A342D] bg-[#F7F3EA] dark:bg-[#292520] text-xs font-medium text-[#2B2721] dark:text-[#F3EDE2] hover:bg-[#EFE9DC] dark:hover:bg-[#312C26] transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <ImagePlus className="w-4 h-4 shrink-0" aria-hidden="true" />
                   <span>Attach</span>
-                </label>
+                </button>
 
                 <button
                   type="button"
@@ -837,6 +840,8 @@ export const AgentStudioView: React.FC<AgentStudioViewProps> = ({
           onChangeBrightness={onChangeBrightness}
           onGeminiHandoff={onGeminiHandoff}
           isExecuting={isRunning}
+          isLiveCallActive={isLiveCallActive}
+          callDurationLabel={formatCallDuration(callDurationSeconds)}
         />
       </div>
 
@@ -871,6 +876,8 @@ export const AgentStudioView: React.FC<AgentStudioViewProps> = ({
               onChangeBrightness={onChangeBrightness}
               onGeminiHandoff={onGeminiHandoff}
               isExecuting={isRunning}
+              isLiveCallActive={isLiveCallActive}
+              callDurationLabel={formatCallDuration(callDurationSeconds)}
             />
           </div>
         </div>

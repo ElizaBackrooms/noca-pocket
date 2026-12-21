@@ -3,16 +3,21 @@ package com.nocapocket.android.agent
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Base64
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
@@ -22,6 +27,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
+import kotlin.coroutines.resume
 
 enum class AccessibilityConnectionState {
     CONNECTED,
@@ -41,13 +50,21 @@ enum class AccessibilityConnectionState {
  */
 class NocaAccessibilityService : AccessibilityService() {
 
+    private var overlayController: NocaOverlayController? = null
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         _isConnected.value = true
         _connectionState.value = AccessibilityConnectionState.CONNECTED
-        rootInActiveWindow?.packageName?.toString()?.takeIf { it.isNotBlank() }?.let {
-            _activePackage.value = it
+        overlayController = NocaOverlayController(this).apply {
+            onMicOrInterrupt = { onOverlayMicTap?.invoke() }
+            onEndCall = { onOverlayEndTap?.invoke() }
+        }
+        val fg = rootInActiveWindow?.packageName?.toString()?.takeIf { it.isNotBlank() }
+        if (fg != null) {
+            _activePackage.value = fg
+            onForegroundPackageChanged?.invoke(fg)
         }
     }
 
@@ -59,7 +76,11 @@ class NocaAccessibilityService : AccessibilityService() {
         }
         val pkg = event?.packageName?.toString()
         if (!pkg.isNullOrBlank() && pkg != "com.android.systemui") {
+            val changed = _activePackage.value != pkg
             _activePackage.value = pkg
+            if (changed) {
+                onForegroundPackageChanged?.invoke(pkg)
+            }
         }
     }
 
@@ -68,6 +89,8 @@ class NocaAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        overlayController?.release()
+        overlayController = null
         if (instance === this) {
             instance = null
         }
@@ -78,11 +101,21 @@ class NocaAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        overlayController?.release()
+        overlayController = null
         if (instance === this) {
             instance = null
         }
         _isConnected.value = false
         _connectionState.value = AccessibilityConnectionState.DISABLED
+    }
+
+    fun showOrUpdateOverlay(snapshot: OverlaySnapshot) {
+        overlayController?.update(snapshot)
+    }
+
+    fun hideOverlay() {
+        overlayController?.hide()
     }
 
     private fun getActiveApplicationRoots(): List<AccessibilityNodeInfo> {
@@ -121,7 +154,7 @@ class NocaAccessibilityService : AccessibilityService() {
         return _activePackage.value
     }
 
-    fun captureUiTree(maxNodes: Int = 55): List<UiNodeSummary> {
+    fun captureUiTree(maxNodes: Int = 70): List<UiNodeSummary> {
         val roots = getActiveApplicationRoots()
         if (roots.isEmpty()) return emptyList()
         val result = mutableListOf<UiNodeSummary>()
@@ -132,7 +165,7 @@ class NocaAccessibilityService : AccessibilityService() {
         return result
     }
 
-    fun formatUiTreeForModel(maxNodes: Int = 50): String {
+    fun formatUiTreeForModel(maxNodes: Int = 65): String {
         val fgPkg = currentForegroundPackage()
         val nodes = captureUiTree(maxNodes)
         if (nodes.isEmpty()) {
@@ -146,10 +179,70 @@ class NocaAccessibilityService : AccessibilityService() {
             val flags = buildList {
                 if (n.clickable) add("clickable")
                 if (n.editable) add("editable")
+                if (n.focused) add("focused")
+                if (n.scrollable) add("scrollable")
+                if (n.checked != null) add(if (n.checked) "checked=on" else "checked=off")
             }.joinToString(",")
             sb.appendLine("${idx + 1}. \"$label\" [$flags] center=(${n.centerX},${n.centerY})")
         }
         return sb.toString().trim()
+    }
+
+    /**
+     * Captures a downscaled JPEG screenshot of the live Android screen on Android 11+ (API 30+)
+     * directly through AccessibilityService.takeScreenshot — no MediaProjection consent popup needed.
+     * Used for multimodal grounding on WebViews, media players, and canvas UIs.
+     */
+    suspend fun captureScreenBase64(maxWidthPx: Int = 720, quality: Int = 62): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return withTimeoutOrNull(2500L) {
+            suspendCancellableCoroutine { cont ->
+                runCatching {
+                    takeScreenshot(
+                        Display.DEFAULT_DISPLAY,
+                        mainExecutor,
+                        object : TakeScreenshotCallback {
+                            override fun onSuccess(screenshot: ScreenshotResult) {
+                                val encoded = runCatching {
+                                    val hwBuffer = screenshot.hardwareBuffer
+                                    val colorSpace = screenshot.colorSpace
+                                    try {
+                                        val hwBitmap = Bitmap.wrapHardwareBuffer(hwBuffer, colorSpace)
+                                            ?: return@runCatching null
+                                        val softBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                                        hwBitmap.recycle()
+                                        if (softBitmap == null) return@runCatching null
+                                        val scaled = if (softBitmap.width > maxWidthPx) {
+                                            val targetHeight = ((softBitmap.height.toFloat() / softBitmap.width.toFloat()) * maxWidthPx)
+                                                .toInt()
+                                                .coerceAtLeast(1)
+                                            val resized = Bitmap.createScaledBitmap(softBitmap, maxWidthPx, targetHeight, true)
+                                            softBitmap.recycle()
+                                            resized
+                                        } else {
+                                            softBitmap
+                                        }
+                                        val out = ByteArrayOutputStream()
+                                        scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                                        scaled.recycle()
+                                        Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                                    } finally {
+                                        runCatching { hwBuffer.close() }
+                                    }
+                                }.getOrNull()
+                                if (cont.isActive) cont.resume(encoded)
+                            }
+
+                            override fun onFailure(errorCode: Int) {
+                                if (cont.isActive) cont.resume(null)
+                            }
+                        }
+                    )
+                }.onFailure {
+                    if (cont.isActive) cont.resume(null)
+                }
+            }
+        }
     }
 
     private fun traverse(
@@ -166,8 +259,9 @@ class NocaAccessibilityService : AccessibilityService() {
         val text = rawText.replace(Regex("[\\r\\n]+"), " ").take(120)
         val desc = rawDesc.replace(Regex("[\\r\\n]+"), " ").take(120)
         val editable = node.isEditable || node.className?.toString()?.contains("EditText", ignoreCase = true) == true
+        val hasLabel = text.isNotEmpty() || desc.isNotEmpty() || viewId.substringAfterLast('/').isNotBlank()
 
-        if (node.isVisibleToUser && (text.isNotEmpty() || desc.isNotEmpty() || node.isClickable || editable)) {
+        if (node.isVisibleToUser && (hasLabel && (text.isNotEmpty() || desc.isNotEmpty() || node.isClickable || editable))) {
             val rect = Rect()
             node.getBoundsInScreen(rect)
             if (rect.width() > 0 && rect.height() > 0) {
@@ -180,7 +274,10 @@ class NocaAccessibilityService : AccessibilityService() {
                         editable = editable,
                         bounds = "[${rect.left},${rect.top},${rect.right},${rect.bottom}]",
                         centerX = rect.centerX(),
-                        centerY = rect.centerY()
+                        centerY = rect.centerY(),
+                        scrollable = node.isScrollable,
+                        checked = if (node.isCheckable) node.isChecked else null,
+                        focused = node.isFocused
                     )
                 )
             }
@@ -296,7 +393,23 @@ class NocaAccessibilityService : AccessibilityService() {
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        val setOk = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        var setOk = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+
+        // Clipboard paste fallback for Chrome address bars, WebViews, and custom rich text inputs
+        if (!setOk) {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            if (cm != null) {
+                runCatching {
+                    val previousClip = cm.primaryClip
+                    cm.setPrimaryClip(ClipData.newPlainText("noca_input", text))
+                    setOk = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                    if (previousClip != null) {
+                        cm.setPrimaryClip(previousClip)
+                    }
+                }
+            }
+        }
+
         if (setOk && submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         }
@@ -342,6 +455,29 @@ class NocaAccessibilityService : AccessibilityService() {
         return dispatchGesture(gesture, null, null)
     }
 
+    fun longPressNodeByText(query: String): Boolean {
+        val cleaned = query.trim()
+        if (cleaned.isEmpty()) return false
+        for (root in getActiveApplicationRoots()) {
+            val matches = root.findAccessibilityNodeInfosByText(cleaned).filter { it.isVisibleToUser }
+            for (node in matches) {
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                if (rect.width() > 0 && rect.height() > 0) {
+                    return dispatchLongPressGesture(rect.centerX().toFloat(), rect.centerY().toFloat())
+                }
+            }
+        }
+        return false
+    }
+
+    fun dispatchLongPressGesture(x: Float, y: Float, holdMs: Long = 650L): Boolean {
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, holdMs)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return dispatchGesture(gesture, null, null)
+    }
+
     fun navigateGlobal(action: String): Boolean {
         return when (action.lowercase().trim()) {
             "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
@@ -349,6 +485,11 @@ class NocaAccessibilityService : AccessibilityService() {
             "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
             "notifications" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
             "quick_settings", "quick settings" -> performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+            "power_dialog", "power menu" -> performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
+            "split_screen", "split screen" -> performGlobalAction(GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN)
+            "lock_screen", "lock" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+            } else false
             else -> false
         }
     }
@@ -381,6 +522,10 @@ class NocaAccessibilityService : AccessibilityService() {
 
         private val _activePackage = MutableStateFlow("com.nocapocket.android")
         val activePackage: StateFlow<String> = _activePackage.asStateFlow()
+
+        var onForegroundPackageChanged: ((String) -> Unit)? = null
+        var onOverlayMicTap: (() -> Unit)? = null
+        var onOverlayEndTap: (() -> Unit)? = null
 
         private val SENSITIVE_VIEW_ID_REGEX =
             Regex("(password|passcode|passwd|pin|secret|otp|token|cvv|api_key)", RegexOption.IGNORE_CASE)

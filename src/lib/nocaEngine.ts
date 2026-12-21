@@ -243,6 +243,8 @@ export const DEFAULT_ANDROID_DEVICE: AndroidDeviceState = {
   wifiEnabled: true,
   airplaneMode: false,
   brightness: 68,
+  flashlight: false,
+  volumeLevel: 65,
   activeApp: 'home',
   lastNotification: 'OpenShell Sandbox active · Android Target Controller ready',
   notes: [
@@ -953,6 +955,62 @@ export function planOfflineNocaTask(
     summaryParts.push(`opened ${url}`);
   }
 
+  // Full-device hardware & clock commands (flashlight, volume, timer, alarm)
+  if (lower.includes('flashlight') || lower.includes('torch')) {
+    const enable = !lower.includes('turn off') && !lower.includes('disable') && !/\boff\b/.test(lower);
+    rawSteps.push({
+      type: 'ui_toggle',
+      title: enable ? 'Turn on flashlight' : 'Turn off flashlight',
+      detail: `Set rear camera torch to ${enable ? 'ON' : 'OFF'}.`,
+      target: 'flashlight',
+      payload: { setting: 'flashlight', value: enable },
+    });
+    summaryParts.push(`turned ${enable ? 'on' : 'off'} the flashlight`);
+  }
+
+  if (lower.includes('mute') || lower.includes('volume up') || lower.includes('louder') || lower.includes('volume down') || lower.includes('quieter')) {
+    const currentVol = device.volumeLevel ?? 65;
+    const nextVol = lower.includes('mute')
+      ? 0
+      : lower.includes('volume up') || lower.includes('louder')
+        ? Math.min(100, currentVol + 20)
+        : Math.max(0, currentVol - 20);
+    rawSteps.push({
+      type: 'ui_toggle',
+      title: nextVol === 0 ? 'Mute media volume' : `Set volume to ${nextVol}%`,
+      detail: `Adjust Android media audio level to ${nextVol}%.`,
+      target: 'volumeLevel',
+      payload: { setting: 'volumeLevel', value: nextVol },
+    });
+    summaryParts.push(nextVol === 0 ? 'muted the phone' : `set volume to ${nextVol}%`);
+  }
+
+  const timerMatch = lower.match(/\b(?:set|start)\s+(?:a\s+)?(\d{1,3})[-\s]?(second|sec|minute|min|hour|hr)s?\s+timer\b/);
+  if (timerMatch) {
+    const label = `${timerMatch[1]} ${timerMatch[2]}`;
+    rawSteps.push({
+      type: 'ui_toggle',
+      title: `Start ${label} timer`,
+      detail: `Start a ${label} countdown in Android Clock.`,
+      target: 'activeTimerLabel',
+      payload: { setting: 'activeTimerLabel', value: label },
+    });
+    summaryParts.push(`started a ${label} timer`);
+  }
+
+  const alarmMatch = lower.match(/\balarm\s+(?:for|at)\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)/);
+  if (alarmMatch) {
+    const timeStr = alarmMatch[1].trim();
+    rawSteps.push({
+      type: 'ui_toggle',
+      title: `Set alarm for ${timeStr}`,
+      detail: `Create an Android Clock alarm for ${timeStr}.`,
+      target: 'activeAlarmLabel',
+      payload: { setting: 'activeAlarmLabel', value: timeStr },
+    });
+    summaryParts.push(`set an alarm for ${timeStr}`);
+  }
+
   const openAppMatch = prompt.match(
     /\b(?:open|launch|start|go to|pull up|bring up|switch to|show me|head to|load)\s+([^,.!?;\n]+?)(?:\s+and\s+|$)/i
   );
@@ -1104,6 +1162,21 @@ export function executeAgentStep(
         nextDevice.brightness = Math.min(100, Math.max(10, numeric));
         nextDevice.activeApp = 'settings';
         output = `Display brightness set to ${nextDevice.brightness}%.`;
+      } else if (setting === 'flashlight') {
+        nextDevice.flashlight = typeof val === 'boolean' ? val : !nextDevice.flashlight;
+        output = `Flashlight is now ${nextDevice.flashlight ? 'ON' : 'OFF'}.`;
+      } else if (setting === 'volumeLevel') {
+        const numeric = typeof val === 'number' ? val : 65;
+        nextDevice.volumeLevel = Math.min(100, Math.max(0, numeric));
+        output = nextDevice.volumeLevel === 0 ? 'Phone muted.' : `Media volume set to ${nextDevice.volumeLevel}%.`;
+      } else if (setting === 'activeTimerLabel') {
+        const label = typeof val === 'string' ? val : '5 min';
+        nextDevice.activeTimerLabel = label;
+        output = `Timer started (${label}).`;
+      } else if (setting === 'activeAlarmLabel') {
+        const label = typeof val === 'string' ? val : '7:00 am';
+        nextDevice.activeAlarmLabel = label;
+        output = `Alarm set for ${label}.`;
       } else {
         output = `UI interaction dispatched on ${step.target ?? 'active view'}.`;
       }

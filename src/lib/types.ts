@@ -87,6 +87,10 @@ export interface AndroidDeviceState {
   wifiEnabled: boolean;
   airplaneMode: boolean;
   brightness: number;
+  flashlight?: boolean;
+  volumeLevel?: number;
+  activeTimerLabel?: string;
+  activeAlarmLabel?: string;
   activeApp: AndroidAppId;
   lastNotification: string;
   notes: AndroidNote[];

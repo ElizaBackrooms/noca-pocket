@@ -773,7 +773,9 @@ export default function App() {
     }));
   };
 
-  const handleToggleDeviceSetting = (setting: 'batterySaver' | 'wifiEnabled' | 'airplaneMode') => {
+  const handleToggleDeviceSetting = (
+    setting: 'batterySaver' | 'wifiEnabled' | 'airplaneMode' | 'flashlight'
+  ) => {
     setState((prev) => {
       const nextVal = !prev.device[setting];
       const nextDevice = {

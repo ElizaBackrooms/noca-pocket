@@ -225,7 +225,7 @@ export const AndroidSetupView: React.FC<AndroidSetupViewProps> = ({
           <div>
             <p className="font-semibold">Quick Troubleshooting Tip</p>
             <p className="mt-0.5">
-              If NOCA Pocket still says "Not Connected" after turning Accessibility ON, make sure you installed the latest v1.3.0 APK (uninstall any older version first), unlock Restricted Settings in Step 2, then toggle NOCA Pocket OFF and ON once in Android Accessibility settings.
+              Install the latest <strong>v1.5.0</strong> APK (uninstall any older version first). Saving a Gemini, NVIDIA, OpenAI, or Anthropic key in the Router Vault now auto-enables cloud routing with a one-tap <strong>Test</strong> button, live screen vision on Android 11+, and background multi-app control with a draggable floating pill over Chrome, YouTube, or any app you open. If it ever says "Not Connected," unlock Restricted Settings in Step 2 and toggle Accessibility OFF and ON once.
             </p>
           </div>
         </div>
