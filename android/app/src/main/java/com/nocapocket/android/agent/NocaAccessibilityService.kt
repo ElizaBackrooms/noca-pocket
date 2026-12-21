@@ -15,9 +15,11 @@ import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.Base64
 import android.view.Display
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
@@ -38,6 +40,19 @@ enum class AccessibilityConnectionState {
     DISABLED
 }
 
+data class AccessibilityDiagnostics(
+    val state: AccessibilityConnectionState = AccessibilityConnectionState.DISABLED,
+    val serviceBound: Boolean = false,
+    val enabledInSettings: Boolean = false,
+    val batteryUnrestricted: Boolean = false,
+    val canPerformGestures: Boolean = false,
+    val canRetrieveWindows: Boolean = false,
+    val canTakeScreenshot: Boolean = false,
+    val activePackage: String = "com.nocapocket.android",
+    val visibleNodeCount: Int = 0,
+    val lastError: String? = null
+)
+
 /**
  * Native Android Target Controller implementing NVIDIA NOCA's full UI observation and
  * phone takeover layer over Android's AccessibilityService API:
@@ -54,42 +69,77 @@ class NocaAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        instance = this
-        _isConnected.value = true
-        _connectionState.value = AccessibilityConnectionState.CONNECTED
-        overlayController = NocaOverlayController(this).apply {
-            onMicOrInterrupt = { onOverlayMicTap?.invoke() }
-            onEndCall = { onOverlayEndTap?.invoke() }
-        }
-        val fg = rootInActiveWindow?.packageName?.toString()?.takeIf { it.isNotBlank() }
-        if (fg != null) {
-            _activePackage.value = fg
-            onForegroundPackageChanged?.invoke(fg)
+        runCatching {
+            instance = this
+            _isConnected.value = true
+            _connectionState.value = AccessibilityConnectionState.CONNECTED
+            _lastError.value = null
+
+            // Reinforce Accessibility flags at runtime so OEM skins (Samsung/MIUI) never drop them
+            serviceInfo = serviceInfo?.apply {
+                flags = flags or
+                    AccessibilityServiceInfo.DEFAULT or
+                    AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                    AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                    AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+                feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
+                notificationTimeout = 80L
+            }
+
+            overlayController?.release()
+            overlayController = NocaOverlayController(this).apply {
+                onMicOrInterrupt = { onOverlayMicTap?.invoke() }
+                onEndCall = { onOverlayEndTap?.invoke() }
+            }
+            val fg = currentForegroundPackage()
+            if (fg.isNotBlank()) {
+                _activePackage.value = fg
+                onForegroundPackageChanged?.invoke(fg)
+            }
+        }.onFailure { err ->
+            _lastError.value = "onServiceConnected: ${err.message ?: err::class.java.simpleName}"
         }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (instance !== this) {
-            instance = this
-            _isConnected.value = true
-            _connectionState.value = AccessibilityConnectionState.CONNECTED
-        }
-        val pkg = event?.packageName?.toString()
-        if (!pkg.isNullOrBlank() && pkg != "com.android.systemui") {
-            val changed = _activePackage.value != pkg
-            _activePackage.value = pkg
-            if (changed) {
-                onForegroundPackageChanged?.invoke(pkg)
+        runCatching {
+            if (instance !== this) {
+                instance = this
+                _isConnected.value = true
+                _connectionState.value = AccessibilityConnectionState.CONNECTED
             }
+            val evt = event ?: return
+            val eventType = evt.eventType
+            if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                eventType != AccessibilityEvent.TYPE_WINDOWS_CHANGED
+            ) {
+                return
+            }
+
+            // Determine real foreground application window so tapping our own TYPE_ACCESSIBILITY_OVERLAY
+            // pill never tricks NOCA into thinking our app returned to the foreground.
+            val realFg = detectForegroundAppPackageFromWindows()
+                ?: evt.packageName?.toString()?.takeIf { it.isNotBlank() && it != "com.android.systemui" }
+                ?: return
+
+            if (realFg != "com.android.systemui" && !isInputMethodPackage(realFg)) {
+                val changed = _activePackage.value != realFg
+                _activePackage.value = realFg
+                if (changed) {
+                    onForegroundPackageChanged?.invoke(realFg)
+                }
+            }
+        }.onFailure { err ->
+            _lastError.value = "onAccessibilityEvent: ${err.message ?: err::class.java.simpleName}"
         }
     }
 
     override fun onInterrupt() {
-        // Service temporarily interrupted by Android system
+        // Service temporarily interrupted by Android system; keep bound reference alive.
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        overlayController?.release()
+        runCatching { overlayController?.release() }
         overlayController = null
         if (instance === this) {
             instance = null
@@ -100,52 +150,123 @@ class NocaAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
-        overlayController?.release()
+        runCatching { overlayController?.release() }
         overlayController = null
         if (instance === this) {
             instance = null
         }
         _isConnected.value = false
         _connectionState.value = AccessibilityConnectionState.DISABLED
+        super.onDestroy()
     }
 
     fun showOrUpdateOverlay(snapshot: OverlaySnapshot) {
-        overlayController?.update(snapshot)
+        runCatching { overlayController?.update(snapshot) }
+            .onFailure { err -> _lastError.value = "Overlay update: ${err.message}" }
     }
 
     fun hideOverlay() {
-        overlayController?.hide()
+        runCatching { overlayController?.hide() }
+    }
+
+    private fun isInputMethodPackage(pkg: String): Boolean {
+        val lower = pkg.lowercase()
+        return lower.contains("inputmethod") ||
+            lower.contains("keyboard") ||
+            lower.contains("gboard") ||
+            lower.contains("swiftkey") ||
+            lower.contains("honeyboard")
+    }
+
+    private fun detectForegroundAppPackageFromWindows(): String? {
+        val windowList = runCatching { windows }.getOrNull().orEmpty()
+        val appWin = windowList
+            .filter {
+                it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    it.root?.packageName != null
+            }
+            .sortedWith(
+                compareByDescending<AccessibilityWindowInfo> { it.isActive }
+                    .thenByDescending { it.isFocused }
+                    .thenByDescending { it.layer }
+            )
+            .firstOrNull()
+        return appWin?.root?.packageName?.toString()?.takeIf { it.isNotBlank() }
+    }
+
+    private fun getScreenBounds(): Rect {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                val bounds = wm?.currentWindowMetrics?.bounds
+                if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                    return bounds
+                }
+            }
+            val dm = resources.displayMetrics
+            Rect(0, 0, dm.widthPixels.coerceAtLeast(360), dm.heightPixels.coerceAtLeast(640))
+        }.getOrElse {
+            Rect(0, 0, 1080, 2400)
+        }
     }
 
     private fun getActiveApplicationRoots(): List<AccessibilityNodeInfo> {
         val roots = mutableListOf<AccessibilityNodeInfo>()
-        val activeRoot = rootInActiveWindow
-        if (activeRoot != null) {
-            roots.add(activeRoot)
-        }
         val windowList = runCatching { windows }.getOrNull().orEmpty()
-        windowList
+
+        val appWindows = windowList
             .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
             .sortedWith(
                 compareByDescending<AccessibilityWindowInfo> { it.isActive }
                     .thenByDescending { it.isFocused }
                     .thenByDescending { it.layer }
             )
+
+        for (win in appWindows) {
+            val r = runCatching { win.root }.getOrNull()
+            if (r != null && roots.none { it == r }) {
+                roots.add(r)
+            }
+        }
+
+        val activeRoot = runCatching { rootInActiveWindow }.getOrNull()
+        if (activeRoot != null) {
+            val activePkg = runCatching { activeRoot.packageName?.toString() }.getOrNull()
+            val hasExternalApp = roots.any {
+                runCatching { it.packageName?.toString() }.getOrNull()?.let { p -> p != packageName } == true
+            }
+            // Do not let our own floating overlay root overshadow Chrome/YouTube
+            val isOwnOverlay = activePkg == packageName && hasExternalApp
+            if (!isOwnOverlay && roots.none { it == activeRoot }) {
+                roots.add(0, activeRoot)
+            }
+        }
+
+        // Append interactive system dialogs (e.g., Android permission popups) as fallback roots
+        windowList
+            .filter {
+                it.type == AccessibilityWindowInfo.TYPE_SYSTEM &&
+                    (it.isActive || it.isFocused)
+            }
             .forEach { win ->
-                val r = win.root
+                val r = runCatching { win.root }.getOrNull()
                 if (r != null && roots.none { it == r }) {
                     roots.add(r)
                 }
             }
+
         return roots
     }
 
     fun currentForegroundPackage(): String {
+        val fromWin = detectForegroundAppPackageFromWindows()
+        if (!fromWin.isNullOrBlank()) {
+            _activePackage.value = fromWin
+            return fromWin
+        }
         val fromRoot = getActiveApplicationRoots()
             .firstOrNull()
-            ?.packageName
-            ?.toString()
+            ?.let { runCatching { it.packageName?.toString() }.getOrNull() }
             ?.takeIf { it.isNotBlank() }
         if (fromRoot != null) {
             _activePackage.value = fromRoot
@@ -155,14 +276,19 @@ class NocaAccessibilityService : AccessibilityService() {
     }
 
     fun captureUiTree(maxNodes: Int = 70): List<UiNodeSummary> {
-        val roots = getActiveApplicationRoots()
-        if (roots.isEmpty()) return emptyList()
-        val result = mutableListOf<UiNodeSummary>()
-        for (root in roots) {
-            traverse(root, result, maxNodes)
-            if (result.size >= maxNodes) break
-        }
-        return result
+        return runCatching {
+            val roots = getActiveApplicationRoots()
+            if (roots.isEmpty()) return emptyList()
+            val screen = getScreenBounds()
+            val result = mutableListOf<UiNodeSummary>()
+            for (root in roots) {
+                traverse(root, result, maxNodes, screen)
+                if (result.size >= maxNodes) break
+            }
+            result
+        }.onFailure { err ->
+            _lastError.value = "captureUiTree: ${err.message ?: err::class.java.simpleName}"
+        }.getOrDefault(emptyList())
     }
 
     fun formatUiTreeForModel(maxNodes: Int = 65): String {
@@ -245,26 +371,47 @@ class NocaAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun isOnScreen(rect: Rect, screen: Rect): Boolean {
+        return rect.width() > 0 &&
+            rect.height() > 0 &&
+            rect.right > 0 &&
+            rect.bottom > 0 &&
+            rect.left < screen.width() &&
+            rect.top < screen.height()
+    }
+
     private fun traverse(
         node: AccessibilityNodeInfo?,
         out: MutableList<UiNodeSummary>,
-        maxNodes: Int
+        maxNodes: Int,
+        screen: Rect
     ) {
         if (node == null || out.size >= maxNodes) return
-        val viewId = node.viewIdResourceName.orEmpty()
-        val sensitiveField = node.isPassword ||
-            SENSITIVE_VIEW_ID_REGEX.containsMatchIn(viewId)
-        val rawText = if (sensitiveField) "[REDACTED_CREDENTIAL]" else node.text?.toString()?.trim().orEmpty()
-        val rawDesc = if (sensitiveField) "" else node.contentDescription?.toString()?.trim().orEmpty()
-        val text = rawText.replace(Regex("[\\r\\n]+"), " ").take(120)
-        val desc = rawDesc.replace(Regex("[\\r\\n]+"), " ").take(120)
-        val editable = node.isEditable || node.className?.toString()?.contains("EditText", ignoreCase = true) == true
-        val hasLabel = text.isNotEmpty() || desc.isNotEmpty() || viewId.substringAfterLast('/').isNotBlank()
+        runCatching {
+            val viewId = node.viewIdResourceName.orEmpty()
+            val sensitiveField = node.isPassword ||
+                SENSITIVE_VIEW_ID_REGEX.containsMatchIn(viewId)
+            val rawText = if (sensitiveField) "[REDACTED_CREDENTIAL]" else node.text?.toString()?.trim().orEmpty()
+            val rawDesc = if (sensitiveField) "" else node.contentDescription?.toString()?.trim().orEmpty()
+            val rawHint = if (sensitiveField) "" else node.hintText?.toString()?.trim().orEmpty()
+            val text = rawText.replace(Regex("[\\r\\n]+"), " ").take(120)
+            val desc = rawDesc.ifBlank { rawHint }.replace(Regex("[\\r\\n]+"), " ").take(120)
+            val editable = node.isEditable || node.className?.toString()?.contains("EditText", ignoreCase = true) == true
+            val hasLabel = text.isNotEmpty() || desc.isNotEmpty() || viewId.substringAfterLast('/').isNotBlank()
 
-        if (node.isVisibleToUser && (hasLabel && (text.isNotEmpty() || desc.isNotEmpty() || node.isClickable || editable))) {
             val rect = Rect()
             node.getBoundsInScreen(rect)
-            if (rect.width() > 0 && rect.height() > 0) {
+            val visibleOrOnScreen = node.isVisibleToUser || (isOnScreen(rect, screen) && (node.isClickable || editable))
+
+            if (visibleOrOnScreen && isOnScreen(rect, screen) && hasLabel &&
+                (text.isNotEmpty() || desc.isNotEmpty() || node.isClickable || editable)
+            ) {
+                val (cx, cy) = clampGesturePoint(
+                    rect.centerX().toFloat(),
+                    rect.centerY().toFloat(),
+                    screen.width(),
+                    screen.height()
+                )
                 out.add(
                     UiNodeSummary(
                         text = text,
@@ -273,74 +420,109 @@ class NocaAccessibilityService : AccessibilityService() {
                         clickable = node.isClickable,
                         editable = editable,
                         bounds = "[${rect.left},${rect.top},${rect.right},${rect.bottom}]",
-                        centerX = rect.centerX(),
-                        centerY = rect.centerY(),
+                        centerX = cx.toInt(),
+                        centerY = cy.toInt(),
                         scrollable = node.isScrollable,
                         checked = if (node.isCheckable) node.isChecked else null,
                         focused = node.isFocused
                     )
                 )
             }
-        }
 
-        for (i in 0 until node.childCount) {
-            if (out.size >= maxNodes) break
-            traverse(node.getChild(i), out, maxNodes)
+            val childCount = node.childCount
+            for (i in 0 until childCount) {
+                if (out.size >= maxNodes) break
+                val child = runCatching { node.getChild(i) }.getOrNull()
+                if (child != null) {
+                    traverse(child, out, maxNodes, screen)
+                }
+            }
         }
     }
 
     fun tapNodeByText(query: String): Boolean {
         val cleaned = query.trim()
         if (cleaned.isEmpty()) return false
-        val roots = getActiveApplicationRoots()
-        if (roots.isEmpty()) return false
+        return runCatching {
+            val roots = getActiveApplicationRoots()
+            if (roots.isEmpty()) return false
+            val screen = getScreenBounds()
 
-        for (root in roots) {
-            val textMatches = root.findAccessibilityNodeInfosByText(cleaned)
-                .filter { it.isVisibleToUser }
-            if (clickOrGestureFirst(textMatches)) return true
+            for (root in roots) {
+                val exactMatches = mutableListOf<AccessibilityNodeInfo>()
+                findNodesByPredicate(root, exactMatches) { n ->
+                    val t = n.text?.toString()?.trim().orEmpty()
+                    val d = n.contentDescription?.toString()?.trim().orEmpty()
+                    val h = n.hintText?.toString()?.trim().orEmpty()
+                    t.equals(cleaned, ignoreCase = true) ||
+                        d.equals(cleaned, ignoreCase = true) ||
+                        h.equals(cleaned, ignoreCase = true)
+                }
+                if (clickOrGestureFirst(prioritizeVisibleOnScreen(exactMatches, screen), screen)) return true
 
-            val exactMatches = mutableListOf<AccessibilityNodeInfo>()
-            findNodesByPredicate(root, exactMatches) { n ->
-                if (!n.isVisibleToUser) return@findNodesByPredicate false
-                val t = n.text?.toString()?.trim().orEmpty()
-                val d = n.contentDescription?.toString()?.trim().orEmpty()
-                t.equals(cleaned, ignoreCase = true) || d.equals(cleaned, ignoreCase = true)
+                val textMatches = runCatching { root.findAccessibilityNodeInfosByText(cleaned) }
+                    .getOrDefault(emptyList())
+                if (clickOrGestureFirst(prioritizeVisibleOnScreen(textMatches, screen), screen)) return true
+
+                val fallbackMatches = mutableListOf<AccessibilityNodeInfo>()
+                findNodesByPredicate(root, fallbackMatches) { n ->
+                    val t = n.text?.toString().orEmpty()
+                    val d = n.contentDescription?.toString().orEmpty()
+                    val h = n.hintText?.toString().orEmpty()
+                    val id = n.viewIdResourceName.orEmpty()
+                    t.contains(cleaned, ignoreCase = true) ||
+                        d.contains(cleaned, ignoreCase = true) ||
+                        h.contains(cleaned, ignoreCase = true) ||
+                        id.endsWith(cleaned, ignoreCase = true)
+                }
+                if (clickOrGestureFirst(prioritizeVisibleOnScreen(fallbackMatches, screen), screen)) return true
             }
-            if (clickOrGestureFirst(exactMatches)) return true
-
-            val fallbackMatches = mutableListOf<AccessibilityNodeInfo>()
-            findNodesByPredicate(root, fallbackMatches) { n ->
-                if (!n.isVisibleToUser) return@findNodesByPredicate false
-                val t = n.text?.toString().orEmpty()
-                val d = n.contentDescription?.toString().orEmpty()
-                val h = n.hintText?.toString().orEmpty()
-                val id = n.viewIdResourceName.orEmpty()
-                t.contains(cleaned, ignoreCase = true) ||
-                    d.contains(cleaned, ignoreCase = true) ||
-                    h.contains(cleaned, ignoreCase = true) ||
-                    id.endsWith(cleaned, ignoreCase = true)
-            }
-            if (clickOrGestureFirst(fallbackMatches)) return true
-        }
-        return false
+            false
+        }.onFailure { err ->
+            _lastError.value = "tapNodeByText: ${err.message ?: err::class.java.simpleName}"
+        }.getOrDefault(false)
     }
 
-    private fun clickOrGestureFirst(nodes: List<AccessibilityNodeInfo>): Boolean {
+    private fun prioritizeVisibleOnScreen(
+        nodes: List<AccessibilityNodeInfo>,
+        screen: Rect
+    ): List<AccessibilityNodeInfo> {
+        return nodes
+            .filter { node ->
+                val rect = Rect()
+                runCatching { node.getBoundsInScreen(rect) }.isSuccess && isOnScreen(rect, screen)
+            }
+            .sortedByDescending { node ->
+                var score = 0
+                if (runCatching { node.isVisibleToUser }.getOrDefault(false)) score += 10
+                if (runCatching { node.isClickable }.getOrDefault(false)) score += 5
+                if (runCatching { node.isEnabled }.getOrDefault(false)) score += 3
+                score
+            }
+    }
+
+    private fun clickOrGestureFirst(nodes: List<AccessibilityNodeInfo>, screen: Rect): Boolean {
         for (node in nodes) {
             var current: AccessibilityNodeInfo? = node
-            while (current != null) {
-                if (current.isClickable && current.isEnabled) {
-                    if (current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                        return true
-                    }
+            var depth = 0
+            while (current != null && depth < 8) {
+                depth += 1
+                val clickable = runCatching { current.isClickable && current.isEnabled }.getOrDefault(false)
+                if (clickable) {
+                    val ok = runCatching { current.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+                    if (ok) return true
                 }
-                current = current.parent
+                current = runCatching { current.parent }.getOrNull()
             }
             val rect = Rect()
-            node.getBoundsInScreen(rect)
-            if (rect.width() > 0 && rect.height() > 0) {
-                if (dispatchTapGesture(rect.centerX().toFloat(), rect.centerY().toFloat())) {
+            if (runCatching { node.getBoundsInScreen(rect) }.isSuccess && isOnScreen(rect, screen)) {
+                val (cx, cy) = clampGesturePoint(
+                    rect.centerX().toFloat(),
+                    rect.centerY().toFloat(),
+                    screen.width(),
+                    screen.height()
+                )
+                if (dispatchTapGesture(cx, cy)) {
                     return true
                 }
             }
@@ -348,17 +530,15 @@ class NocaAccessibilityService : AccessibilityService() {
         return false
     }
 
-    fun typeText(text: String, fieldHint: String? = null, submit: Boolean = false): Boolean {
+    private fun findEditableTarget(fieldHint: String?): AccessibilityNodeInfo? {
         val roots = getActiveApplicationRoots()
-        if (roots.isEmpty()) return false
-        var targetNode: AccessibilityNodeInfo? = null
-
+        val screen = getScreenBounds()
         for (root in roots) {
             if (!fieldHint.isNullOrBlank()) {
                 val candidates = mutableListOf<AccessibilityNodeInfo>()
                 findNodesByPredicate(root, candidates) { n ->
                     val isEdit = n.isEditable || n.className?.toString()?.contains("EditText", true) == true
-                    if (!isEdit || !n.isVisibleToUser) return@findNodesByPredicate false
+                    if (!isEdit) return@findNodesByPredicate false
                     val label = listOf(
                         n.text?.toString().orEmpty(),
                         n.contentDescription?.toString().orEmpty(),
@@ -367,33 +547,32 @@ class NocaAccessibilityService : AccessibilityService() {
                     ).joinToString(" ")
                     label.contains(fieldHint, ignoreCase = true)
                 }
-                targetNode = candidates.firstOrNull()
-                if (targetNode != null) break
+                val best = prioritizeVisibleOnScreen(candidates, screen).firstOrNull()
+                if (best != null) return best
             }
 
-            targetNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            if (targetNode != null && (targetNode.isEditable || targetNode.className?.toString()?.contains("EditText", true) == true)) {
-                break
-            } else {
-                targetNode = null
+            val focused = runCatching { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
+            if (focused != null && (focused.isEditable || focused.className?.toString()?.contains("EditText", true) == true)) {
+                return focused
             }
 
             val allEditable = mutableListOf<AccessibilityNodeInfo>()
             findNodesByPredicate(root, allEditable) { n ->
-                n.isVisibleToUser && (n.isEditable || n.className?.toString()?.contains("EditText", true) == true)
+                n.isEditable || n.className?.toString()?.contains("EditText", true) == true
             }
-            targetNode = allEditable.firstOrNull()
-            if (targetNode != null) break
+            val bestEditable = prioritizeVisibleOnScreen(allEditable, screen).firstOrNull()
+            if (bestEditable != null) return bestEditable
         }
+        return null
+    }
 
-        val node = targetNode ?: return false
-        node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-
+    private fun applyTextToNode(node: AccessibilityNodeInfo, text: String, submit: Boolean): Boolean {
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        var setOk = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        var setOk = runCatching {
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        }.getOrDefault(false)
 
         // Clipboard paste fallback for Chrome address bars, WebViews, and custom rich text inputs
         if (!setOk) {
@@ -410,33 +589,110 @@ class NocaAccessibilityService : AccessibilityService() {
             }
         }
 
-        if (setOk && submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        if (setOk && submit) {
+            var submitted = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                submitted = runCatching {
+                    node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                }.getOrDefault(false)
+            }
+            if (!submitted) {
+                tapNodeByText("Search") || tapNodeByText("Go") || tapNodeByText("Send")
+            }
         }
         return setOk
     }
 
+    fun typeText(text: String, fieldHint: String? = null, submit: Boolean = false): Boolean {
+        return runCatching {
+            val node = findEditableTarget(fieldHint) ?: return false
+            runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+            runCatching { node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+            applyTextToNode(node, text, submit)
+        }.onFailure { err ->
+            _lastError.value = "typeText: ${err.message ?: err::class.java.simpleName}"
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Suspend-capable text input that handles Chrome, YouTube, and Settings fake search boxes
+     * which open a real EditText ~250ms after the initial tap/focus.
+     */
+    suspend fun typeTextReliable(text: String, fieldHint: String? = null, submit: Boolean = false): Boolean {
+        return runCatching {
+            var node = findEditableTarget(fieldHint)
+            if (node == null && !fieldHint.isNullOrBlank()) {
+                if (tapNodeByText(fieldHint)) {
+                    delay(350L)
+                    node = findEditableTarget(fieldHint)
+                }
+            }
+            if (node == null) return false
+
+            runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+            runCatching { node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+            delay(220L)
+
+            val refreshedNode = findEditableTarget(fieldHint) ?: node
+            applyTextToNode(refreshedNode, text, submit)
+        }.onFailure { err ->
+            _lastError.value = "typeTextReliable: ${err.message ?: err::class.java.simpleName}"
+        }.getOrDefault(false)
+    }
+
     fun scrollScreen(direction: String): Boolean {
-        val dm = resources.displayMetrics
-        val w = dm.widthPixels.toFloat().coerceAtLeast(720f)
-        val h = dm.heightPixels.toFloat().coerceAtLeast(1280f)
+        val screen = getScreenBounds()
+        val w = screen.width().toFloat()
+        val h = screen.height().toFloat()
         val cx = w * 0.5f
         val cy = h * 0.5f
 
-        return when (direction.lowercase().trim()) {
+        val gestureOk = when (direction.lowercase().trim()) {
             "down", "forward" -> dispatchSwipeGesture(cx, h * 0.78f, cx, h * 0.25f)
             "up", "backward" -> dispatchSwipeGesture(cx, h * 0.28f, cx, h * 0.78f)
             "left" -> dispatchSwipeGesture(w * 0.82f, cy, w * 0.18f, cy)
             "right" -> dispatchSwipeGesture(w * 0.18f, cy, w * 0.82f, cy)
             else -> dispatchSwipeGesture(cx, h * 0.78f, cx, h * 0.25f)
         }
+        if (gestureOk) return true
+
+        // Fallback to native AccessibilityNodeInfo scroll action when gesture dispatch is unavailable
+        val action = when (direction.lowercase().trim()) {
+            "up", "backward", "right" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            else -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        }
+        return runCatching {
+            for (root in getActiveApplicationRoots()) {
+                val scrollables = mutableListOf<AccessibilityNodeInfo>()
+                findNodesByPredicate(root, scrollables) { it.isScrollable }
+                for (node in scrollables) {
+                    if (node.performAction(action)) return true
+                }
+            }
+            false
+        }.getOrDefault(false)
+    }
+
+    suspend fun dispatchTapGestureAndAwait(x: Float, y: Float): Boolean {
+        val screen = getScreenBounds()
+        val (cx, cy) = clampGesturePoint(x, y, screen.width(), screen.height())
+        val path = Path().apply { moveTo(cx, cy) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 90L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return dispatchGestureAndAwait(gesture)
     }
 
     fun dispatchTapGesture(x: Float, y: Float): Boolean {
-        val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 90L)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return dispatchGesture(gesture, null, null)
+        return runCatching {
+            val screen = getScreenBounds()
+            val (cx, cy) = clampGesturePoint(x, y, screen.width(), screen.height())
+            val path = Path().apply { moveTo(cx, cy) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 90L)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, null, null)
+        }.onFailure { err ->
+            _lastError.value = "dispatchTapGesture: ${err.message ?: err::class.java.simpleName}"
+        }.getOrDefault(false)
     }
 
     fun dispatchSwipeGesture(
@@ -446,52 +702,110 @@ class NocaAccessibilityService : AccessibilityService() {
         endY: Float,
         durationMs: Long = 320L
     ): Boolean {
-        val path = Path().apply {
-            moveTo(startX, startY)
-            lineTo(endX, endY)
-        }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return dispatchGesture(gesture, null, null)
+        return runCatching {
+            val screen = getScreenBounds()
+            val (sx, sy) = clampGesturePoint(startX, startY, screen.width(), screen.height())
+            val (ex, ey) = clampGesturePoint(endX, endY, screen.width(), screen.height())
+            val path = Path().apply {
+                moveTo(sx, sy)
+                lineTo(ex, ey)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(50L, 2000L))
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, null, null)
+        }.onFailure { err ->
+            _lastError.value = "dispatchSwipeGesture: ${err.message ?: err::class.java.simpleName}"
+        }.getOrDefault(false)
+    }
+
+    private suspend fun dispatchGestureAndAwait(gesture: GestureDescription): Boolean {
+        return withTimeoutOrNull(1800L) {
+            suspendCancellableCoroutine { cont ->
+                val accepted = runCatching {
+                    dispatchGesture(
+                        gesture,
+                        object : GestureResultCallback() {
+                            override fun onCompleted(gestureDescription: GestureDescription?) {
+                                if (cont.isActive) cont.resume(true)
+                            }
+
+                            override fun onCancelled(gestureDescription: GestureDescription?) {
+                                if (cont.isActive) cont.resume(false)
+                            }
+                        },
+                        null
+                    )
+                }.onFailure { err ->
+                    _lastError.value = "dispatchGesture: ${err.message ?: err::class.java.simpleName}"
+                }.getOrDefault(false)
+                if (!accepted && cont.isActive) {
+                    cont.resume(false)
+                }
+            }
+        } ?: false
     }
 
     fun longPressNodeByText(query: String): Boolean {
         val cleaned = query.trim()
         if (cleaned.isEmpty()) return false
-        for (root in getActiveApplicationRoots()) {
-            val matches = root.findAccessibilityNodeInfosByText(cleaned).filter { it.isVisibleToUser }
-            for (node in matches) {
-                val rect = Rect()
-                node.getBoundsInScreen(rect)
-                if (rect.width() > 0 && rect.height() > 0) {
-                    return dispatchLongPressGesture(rect.centerX().toFloat(), rect.centerY().toFloat())
+        return runCatching {
+            val screen = getScreenBounds()
+            for (root in getActiveApplicationRoots()) {
+                val matches = prioritizeVisibleOnScreen(
+                    runCatching { root.findAccessibilityNodeInfosByText(cleaned) }.getOrDefault(emptyList()),
+                    screen
+                )
+                for (node in matches) {
+                    val rect = Rect()
+                    node.getBoundsInScreen(rect)
+                    if (isOnScreen(rect, screen)) {
+                        val (cx, cy) = clampGesturePoint(
+                            rect.centerX().toFloat(),
+                            rect.centerY().toFloat(),
+                            screen.width(),
+                            screen.height()
+                        )
+                        return dispatchLongPressGesture(cx, cy)
+                    }
                 }
             }
-        }
-        return false
+            false
+        }.onFailure { err ->
+            _lastError.value = "longPressNodeByText: ${err.message ?: err::class.java.simpleName}"
+        }.getOrDefault(false)
     }
 
     fun dispatchLongPressGesture(x: Float, y: Float, holdMs: Long = 650L): Boolean {
-        val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, holdMs)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return dispatchGesture(gesture, null, null)
+        return runCatching {
+            val screen = getScreenBounds()
+            val (cx, cy) = clampGesturePoint(x, y, screen.width(), screen.height())
+            val path = Path().apply { moveTo(cx, cy) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, holdMs.coerceIn(300L, 2500L))
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, null, null)
+        }.onFailure { err ->
+            _lastError.value = "dispatchLongPressGesture: ${err.message ?: err::class.java.simpleName}"
+        }.getOrDefault(false)
     }
 
     fun navigateGlobal(action: String): Boolean {
-        return when (action.lowercase().trim()) {
-            "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
-            "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
-            "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
-            "notifications" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
-            "quick_settings", "quick settings" -> performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
-            "power_dialog", "power menu" -> performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
-            "split_screen", "split screen" -> performGlobalAction(GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN)
-            "lock_screen", "lock" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
-            } else false
-            else -> false
-        }
+        return runCatching {
+            when (action.lowercase().trim()) {
+                "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
+                "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
+                "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
+                "notifications" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+                "quick_settings", "quick settings" -> performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+                "power_dialog", "power menu" -> performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
+                "split_screen", "split screen" -> performGlobalAction(GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN)
+                "lock_screen", "lock" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+                } else false
+                else -> false
+            }
+        }.onFailure { err ->
+            _lastError.value = "navigateGlobal: ${err.message ?: err::class.java.simpleName}"
+        }.getOrDefault(false)
     }
 
     private fun findNodesByPredicate(
@@ -499,13 +813,19 @@ class NocaAccessibilityService : AccessibilityService() {
         out: MutableList<AccessibilityNodeInfo>,
         predicate: (AccessibilityNodeInfo) -> Boolean
     ) {
-        if (node == null || out.size >= 16) return
-        if (predicate(node)) {
-            out.add(node)
-        }
-        for (i in 0 until node.childCount) {
-            if (out.size >= 16) break
-            findNodesByPredicate(node.getChild(i), out, predicate)
+        if (node == null || out.size >= 24) return
+        runCatching {
+            if (predicate(node)) {
+                out.add(node)
+            }
+            val childCount = node.childCount
+            for (i in 0 until childCount) {
+                if (out.size >= 24) break
+                val child = runCatching { node.getChild(i) }.getOrNull()
+                if (child != null) {
+                    findNodesByPredicate(child, out, predicate)
+                }
+            }
         }
     }
 
@@ -523,9 +843,42 @@ class NocaAccessibilityService : AccessibilityService() {
         private val _activePackage = MutableStateFlow("com.nocapocket.android")
         val activePackage: StateFlow<String> = _activePackage.asStateFlow()
 
+        private val _lastError = MutableStateFlow<String?>(null)
+        val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
         var onForegroundPackageChanged: ((String) -> Unit)? = null
         var onOverlayMicTap: (() -> Unit)? = null
         var onOverlayEndTap: (() -> Unit)? = null
+
+        fun clampGesturePoint(x: Float, y: Float, width: Int, height: Int): Pair<Float, Float> {
+            val maxX = (width - 2).coerceAtLeast(2).toFloat()
+            val maxY = (height - 2).coerceAtLeast(2).toFloat()
+            return x.coerceIn(2f, maxX) to y.coerceIn(2f, maxY)
+        }
+
+        fun matchesEnabledServiceEntry(
+            entry: String,
+            packageName: String,
+            serviceClassName: String = NocaAccessibilityService::class.java.name
+        ): Boolean {
+            val trimmed = entry.trim()
+            if (trimmed.isEmpty()) return false
+            val slashIdx = trimmed.indexOf('/')
+            if (slashIdx <= 0 || slashIdx >= trimmed.length - 1) return false
+            val entryPkg = trimmed.substring(0, slashIdx)
+            val entryCls = trimmed.substring(slashIdx + 1)
+            if (!entryPkg.equals(packageName, ignoreCase = true)) return false
+            val simpleName = serviceClassName.substringAfterLast('.')
+            val relativeClass = if (serviceClassName.startsWith("$packageName.")) {
+                serviceClassName.removePrefix(packageName)
+            } else {
+                ".agent.$simpleName"
+            }
+            return entryCls.equals(serviceClassName, ignoreCase = true) ||
+                entryCls.equals(relativeClass, ignoreCase = true) ||
+                entryCls.endsWith(".$simpleName", ignoreCase = true) ||
+                entryCls.equals(simpleName, ignoreCase = true)
+        }
 
         private val SENSITIVE_VIEW_ID_REGEX =
             Regex("(password|passcode|passwd|pin|secret|otp|token|cvv|api_key)", RegexOption.IGNORE_CASE)
@@ -597,25 +950,18 @@ class NocaAccessibilityService : AccessibilityService() {
             "google docs" to listOf("docs", "google docs")
         )
 
-        fun refreshConnectionStatus(context: Context): AccessibilityConnectionState {
-            if (instance != null) {
-                _isConnected.value = true
-                _connectionState.value = AccessibilityConnectionState.CONNECTED
-                return AccessibilityConnectionState.CONNECTED
-            }
-
-            val expectedComponent = ComponentName(context.packageName, NocaAccessibilityService::class.java.name)
-            val fullName = expectedComponent.flattenToString()
-            val shortName = expectedComponent.flattenToShortString()
-
+        private fun isEnabledInSystemSettings(context: Context): Boolean {
+            val svcClass = NocaAccessibilityService::class.java.name
             val enabledViaManager = runCatching {
                 val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
                 am?.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
                     ?.any { info ->
                         val si = info.resolveInfo?.serviceInfo
-                        si != null &&
+                        val byServiceInfo = si != null &&
                             si.packageName == context.packageName &&
-                            si.name == NocaAccessibilityService::class.java.name
+                            (si.name == svcClass || si.name.endsWith("NocaAccessibilityService"))
+                        val byId = info.id?.let { matchesEnabledServiceEntry(it, context.packageName, svcClass) } == true
+                        byServiceInfo || byId
                     } == true
             }.getOrDefault(false)
 
@@ -625,12 +971,21 @@ class NocaAccessibilityService : AccessibilityService() {
                     Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
                 ).orEmpty()
                 setting.split(':').any { entry ->
-                    entry.equals(fullName, ignoreCase = true) ||
-                        entry.equals(shortName, ignoreCase = true)
+                    matchesEnabledServiceEntry(entry, context.packageName, svcClass)
                 }
             }.getOrDefault(false)
 
-            val nextState = if (enabledViaManager || enabledViaSettings) {
+            return enabledViaManager || enabledViaSettings
+        }
+
+        fun refreshConnectionStatus(context: Context): AccessibilityConnectionState {
+            if (instance != null) {
+                _isConnected.value = true
+                _connectionState.value = AccessibilityConnectionState.CONNECTED
+                return AccessibilityConnectionState.CONNECTED
+            }
+
+            val nextState = if (isEnabledInSystemSettings(context)) {
                 AccessibilityConnectionState.ENABLED_WAITING_BIND
             } else {
                 AccessibilityConnectionState.DISABLED
@@ -640,12 +995,96 @@ class NocaAccessibilityService : AccessibilityService() {
             return nextState
         }
 
+        fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+            return runCatching {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+            }.getOrDefault(false)
+        }
+
+        fun requestIgnoreBatteryOptimizations(context: Context) {
+            val directIntent = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:${context.packageName}")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+            runCatching {
+                context.startActivity(directIntent)
+            }.onFailure {
+                runCatching {
+                    context.startActivity(
+                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }.onFailure {
+                    openAppDetailsSettings(context)
+                }
+            }
+        }
+
+        /**
+         * Opens Android Accessibility Settings and passes AOSP/Pixel/Samsung highlight extras
+         * to jump directly to NOCA Pocket Controller when supported by the OEM.
+         */
+        fun openAccessibilitySettings(context: Context) {
+            val componentName = ComponentName(
+                context.packageName,
+                NocaAccessibilityService::class.java.name
+            ).flattenToString()
+
+            val highlightBundle = Bundle().apply {
+                putString(":settings:fragment_args_key", componentName)
+            }
+            val deepIntent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                putExtra(":settings:fragment_args_key", componentName)
+                putExtra(":settings:show_fragment_args", highlightBundle)
+            }
+
+            runCatching {
+                context.startActivity(deepIntent)
+            }.onFailure {
+                runCatching {
+                    context.startActivity(
+                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }
+            }
+        }
+
         fun openAppDetailsSettings(context: Context) {
             val intent = Intent(
                 Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                 Uri.fromParts("package", context.packageName, null)
             ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
+            runCatching { context.startActivity(intent) }
+        }
+
+        fun collectDiagnostics(context: Context): AccessibilityDiagnostics {
+            val state = refreshConnectionStatus(context)
+            val svc = instance
+            val caps = runCatching { svc?.serviceInfo?.capabilities ?: 0 }.getOrDefault(0)
+            val canGestures = (caps and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES) != 0
+            val canWindows = (caps and AccessibilityServiceInfo.CAPABILITY_CAN_RETRIEVE_WINDOW_CONTENT) != 0
+            val canShot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                (caps and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) != 0
+            } else {
+                false
+            }
+            val nodesCount = if (svc != null) svc.captureUiTree(65).size else 0
+            return AccessibilityDiagnostics(
+                state = state,
+                serviceBound = svc != null,
+                enabledInSettings = isEnabledInSystemSettings(context),
+                batteryUnrestricted = isIgnoringBatteryOptimizations(context),
+                canPerformGestures = canGestures,
+                canRetrieveWindows = canWindows,
+                canTakeScreenshot = canShot,
+                activePackage = svc?.currentForegroundPackage() ?: _activePackage.value,
+                visibleNodeCount = nodesCount,
+                lastError = _lastError.value
+            )
         }
 
         fun listInstalledAppNames(context: Context, maxCount: Int = 60): List<String> {

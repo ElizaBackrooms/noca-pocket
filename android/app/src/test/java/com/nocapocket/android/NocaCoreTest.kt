@@ -1,5 +1,6 @@
 package com.nocapocket.android
 
+import com.nocapocket.android.agent.NocaAccessibilityService
 import com.nocapocket.android.model.ModelProvider
 import com.nocapocket.android.model.NetworkPolicyMode
 import com.nocapocket.android.model.OpenShellPolicy
@@ -83,5 +84,33 @@ class NocaCoreTest {
         assertFalse(scrubbed.contains("secret_token_value"))
         assertTrue(scrubbed.contains("[REDACTED_KEY]"))
         assertTrue(scrubbed.contains("Bearer [REDACTED]"))
+    }
+
+    @Test
+    fun clampGesturePointPreventsNegativeAndOutOfBoundsGestureCrashes() {
+        val (nx, ny) = NocaAccessibilityService.clampGesturePoint(-250f, -40f, 1080, 2400)
+        assertEquals(2f, nx, 0.01f)
+        assertEquals(2f, ny, 0.01f)
+
+        val (ox, oy) = NocaAccessibilityService.clampGesturePoint(1500f, 3000f, 1080, 2400)
+        assertEquals(1078f, ox, 0.01f)
+        assertEquals(2398f, oy, 0.01f)
+
+        val (okX, okY) = NocaAccessibilityService.clampGesturePoint(540f, 1200f, 1080, 2400)
+        assertEquals(540f, okX, 0.01f)
+        assertEquals(1200f, okY, 0.01f)
+    }
+
+    @Test
+    fun matchesEnabledServiceEntryRecognizesFullShortAndRelativeComponentNames() {
+        val pkg = "com.nocapocket.android"
+        val cls = "com.nocapocket.android.agent.NocaAccessibilityService"
+
+        assertTrue(NocaAccessibilityService.matchesEnabledServiceEntry("$pkg/$cls", pkg, cls))
+        assertTrue(NocaAccessibilityService.matchesEnabledServiceEntry("$pkg/.agent.NocaAccessibilityService", pkg, cls))
+        assertTrue(NocaAccessibilityService.matchesEnabledServiceEntry("  $pkg/.agent.NocaAccessibilityService  ", pkg, cls))
+        assertFalse(NocaAccessibilityService.matchesEnabledServiceEntry("com.other.app/$cls", pkg, cls))
+        assertFalse(NocaAccessibilityService.matchesEnabledServiceEntry("$pkg/.agent.OtherService", pkg, cls))
+        assertFalse(NocaAccessibilityService.matchesEnabledServiceEntry("", pkg, cls))
     }
 }

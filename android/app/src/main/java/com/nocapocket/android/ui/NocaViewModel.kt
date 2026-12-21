@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import com.nocapocket.android.agent.AccessibilityConnectionState
+import com.nocapocket.android.agent.AccessibilityDiagnostics
 import com.nocapocket.android.agent.NocaAgentCoordinator
 import com.nocapocket.android.agent.VoicePhase
 import com.nocapocket.android.model.AgentRun
@@ -54,6 +55,7 @@ class NocaViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<NocaUiState> = coordinator.uiState
     val accessibilityConnected: StateFlow<Boolean> = coordinator.accessibilityConnected
     val accessibilityState: StateFlow<AccessibilityConnectionState> = coordinator.accessibilityState
+    val diagnostics: StateFlow<AccessibilityDiagnostics> = coordinator.diagnostics
     val activePackage: StateFlow<String> = coordinator.activePackage
     val isSpeaking: StateFlow<Boolean> = coordinator.isSpeaking
     val voicePhase: StateFlow<VoicePhase> = coordinator.voicePhase

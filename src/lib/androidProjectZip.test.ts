@@ -33,11 +33,20 @@ test('collectAndroidProjectFiles discovers all core native Android Kotlin and Gr
   assert.ok(paths.includes('local.properties.example'));
 
   const byPath = new Map(files.map((f) => [f.relativePath, f.content]));
-  assert.ok(byPath.get('app/build.gradle.kts')?.includes('versionCode = 5'));
-  assert.ok(byPath.get('app/build.gradle.kts')?.includes('versionName = "1.5.0"'));
+  const gradle = byPath.get('app/build.gradle.kts') ?? '';
+  assert.ok(gradle.includes('versionCode = 6'));
+  assert.ok(gradle.includes('versionName = "1.5.1"'));
+  assert.ok(!gradle.includes('applicationIdSuffix = ".debug"'));
+  assert.ok(byPath.get('app/src/main/AndroidManifest.xml')?.includes('REQUEST_IGNORE_BATTERY_OPTIMIZATIONS'));
   assert.ok(byPath.get('app/src/main/java/com/nocapocket/android/model/NocaModels.kt')?.includes('NetworkPolicyMode.CLOUD_ALLOWLIST'));
+  assert.ok(byPath.get('app/src/main/res/xml/noca_accessibility_service.xml')?.includes('flagDefault|flagReportViewIds'));
   assert.ok(byPath.get('app/src/main/res/xml/noca_accessibility_service.xml')?.includes('android:canTakeScreenshot="true"'));
-  assert.ok(byPath.get('app/src/main/java/com/nocapocket/android/agent/NocaAccessibilityService.kt')?.includes('captureScreenBase64'));
+  const a11ySrc = byPath.get('app/src/main/java/com/nocapocket/android/agent/NocaAccessibilityService.kt') ?? '';
+  assert.ok(a11ySrc.includes('captureScreenBase64'));
+  assert.ok(a11ySrc.includes('clampGesturePoint'));
+  assert.ok(a11ySrc.includes('AccessibilityDiagnostics'));
+  assert.ok(a11ySrc.includes('openAccessibilitySettings'));
+  assert.ok(a11ySrc.includes('typeTextReliable'));
   assert.ok(byPath.get('.github/workflows/build-apk.yml')?.includes('testDebugUnitTest'));
 });
 

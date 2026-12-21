@@ -4,7 +4,6 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.provider.Settings
 import android.speech.RecognizerIntent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -72,6 +71,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.nocapocket.android.agent.AccessibilityConnectionState
+import com.nocapocket.android.agent.AccessibilityDiagnostics
 import com.nocapocket.android.agent.NocaAccessibilityService
 import com.nocapocket.android.agent.VoicePhase
 import com.nocapocket.android.model.ExecutionMode
@@ -93,6 +93,7 @@ fun NocaApp(
 ) {
     val state by viewModel.uiState.collectAsState()
     val accessibilityState by viewModel.accessibilityState.collectAsState()
+    val diagnostics by viewModel.diagnostics.collectAsState()
     val activePackage by viewModel.activePackage.collectAsState()
     val voicePhase by viewModel.voicePhase.collectAsState()
     val partialTranscript by viewModel.partialTranscript.collectAsState()
@@ -152,6 +153,7 @@ fun NocaApp(
             0 -> AgentTab(
                 state = state,
                 accessibilityState = accessibilityState,
+                diagnostics = diagnostics,
                 activePackage = activePackage,
                 voicePhase = voicePhase,
                 partialTranscript = partialTranscript,
@@ -200,6 +202,7 @@ fun NocaApp(
             3 -> DeviceControllerTab(
                 state = state,
                 accessibilityState = accessibilityState,
+                diagnostics = diagnostics,
                 activePackage = activePackage,
                 modifier = Modifier.padding(innerPadding),
                 onOpenGemini = viewModel::openGeminiApp,
@@ -217,6 +220,7 @@ fun NocaApp(
 private fun AgentTab(
     state: NocaUiState,
     accessibilityState: AccessibilityConnectionState,
+    diagnostics: AccessibilityDiagnostics,
     activePackage: String,
     voicePhase: VoicePhase,
     partialTranscript: String,
@@ -310,30 +314,25 @@ private fun AgentTab(
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             text = if (accessibilityState == AccessibilityConnectionState.ENABLED_WAITING_BIND) {
-                                "Accessibility Enabled — Flip Off & Back On"
+                                "Accessibility Enabled — Re-Toggle Once to Bind"
                             } else {
-                                "Turn On Phone Control (2 Quick Steps)"
+                                "Turn On Phone Control (Quick Fix)"
                             },
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
                             text = if (accessibilityState == AccessibilityConnectionState.ENABLED_WAITING_BIND) {
-                                "Android sees NOCA Pocket turned ON, but needs a quick refresh. Open Accessibility Settings, turn NOCA Pocket OFF then ON again, and return here."
+                                "Android shows NOCA Pocket turned ON in Settings, but stopped the background binding (often due to Battery Optimization or an APK reinstall). Tap 'Unrestricted Battery' below, then open Accessibility Settings and flip NOCA Pocket OFF and back ON once."
                             } else {
-                                "1) If the switch is grayed out on Android 13+, tap App Info below -> tap the 3-dot menu top right -> Allow restricted settings.\n2) Tap Accessibility Settings -> Downloaded apps -> NOCA Pocket -> turn ON -> Allow."
+                                "1) Tap Accessibility Settings -> Downloaded apps (Pixel) or Installed apps (Samsung) -> tap NOCA Pocket Controller.\n2) If Android 13–15 says 'Restricted setting', tap App Info below -> tap the 3-dot menu top right -> Allow restricted settings -> then go back and flip the switch ON."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
-                                onClick = {
-                                    context.startActivity(
-                                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    )
-                                }
+                                onClick = { NocaAccessibilityService.openAccessibilitySettings(context) }
                             ) {
                                 Text("Accessibility Settings")
                             }
@@ -343,11 +342,18 @@ private fun AgentTab(
                                 Text("Refresh")
                             }
                         }
-                        if (accessibilityState == AccessibilityConnectionState.DISABLED) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
                                 onClick = { NocaAccessibilityService.openAppDetailsSettings(context) }
                             ) {
-                                Text("App Info (Allow Restricted Settings)")
+                                Text("App Info (Restricted)")
+                            }
+                            if (!diagnostics.batteryUnrestricted) {
+                                OutlinedButton(
+                                    onClick = { NocaAccessibilityService.requestIgnoreBatteryOptimizations(context) }
+                                ) {
+                                    Text("Unrestricted Battery")
+                                }
                             }
                         }
                     }
@@ -359,28 +365,53 @@ private fun AgentTab(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Phone Control Active",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Text(
-                                text = "Connected · Active app: $activePackage",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Phone Control Active",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = "Connected · Active app: $activePackage",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            OutlinedButton(onClick = onTestAccessibility) {
+                                Text("Test")
+                            }
                         }
-                        OutlinedButton(onClick = onTestAccessibility) {
-                            Text("Test")
+                        if (!diagnostics.batteryUnrestricted) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Battery optimization is ON — Android may disconnect Accessibility in the background.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.padding(4.dp))
+                                OutlinedButton(
+                                    onClick = { NocaAccessibilityService.requestIgnoreBatteryOptimizations(context) }
+                                ) {
+                                    Text("Fix Battery")
+                                }
+                            }
                         }
                     }
                 }
@@ -934,6 +965,7 @@ private fun PolicyToggleRow(label: String, checked: Boolean, onToggle: () -> Uni
 private fun DeviceControllerTab(
     state: NocaUiState,
     accessibilityState: AccessibilityConnectionState,
+    diagnostics: AccessibilityDiagnostics,
     activePackage: String,
     modifier: Modifier,
     onOpenGemini: () -> Unit,
@@ -961,19 +993,15 @@ private fun DeviceControllerTab(
                             AccessibilityConnectionState.CONNECTED ->
                                 "Connected · Active app: $activePackage"
                             AccessibilityConnectionState.ENABLED_WAITING_BIND ->
-                                "Enabled in Settings, waiting to connect · Open Accessibility Settings, toggle NOCA Pocket OFF then ON, then tap Refresh."
+                                "Enabled in Settings, waiting to bind · Tap Unrestricted Battery, then toggle NOCA Pocket OFF and back ON in Accessibility Settings."
                             AccessibilityConnectionState.DISABLED ->
-                                "Not connected yet · Follow the 4-step guide below to enable full phone control."
+                                "Not connected yet · Follow the steps below to unlock Restricted Settings and enable full phone control."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = {
-                            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            context.startActivity(intent)
-                        }) {
+                        Button(onClick = { NocaAccessibilityService.openAccessibilitySettings(context) }) {
                             Text("Accessibility Settings")
                         }
                         OutlinedButton(onClick = onRefreshAccessibility) {
@@ -987,9 +1015,52 @@ private fun DeviceControllerTab(
                             }
                         } else {
                             OutlinedButton(onClick = { NocaAccessibilityService.openAppDetailsSettings(context) }) {
-                                Text("App Info (Restricted Settings)")
+                                Text("App Info (Restricted)")
                             }
                         }
+                        OutlinedButton(onClick = { NocaAccessibilityService.requestIgnoreBatteryOptimizations(context) }) {
+                            Text(if (diagnostics.batteryUnrestricted) "Battery: Unrestricted" else "Fix Battery Sleep")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Live Accessibility Diagnostics Card
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Live Accessibility Diagnostics", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = "Service bound: ${if (diagnostics.serviceBound) "Yes" else "No"} · Enabled in Android Settings: ${if (diagnostics.enabledInSettings) "Yes" else "No"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = "Battery Unrestricted: ${if (diagnostics.batteryUnrestricted) "Yes" else "No (recommended!)"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = "Capabilities: Windows=${if (diagnostics.canRetrieveWindows) "ON" else "OFF"} · Gestures=${if (diagnostics.canPerformGestures) "ON" else "OFF"} · Vision=${if (diagnostics.canTakeScreenshot) "ON" else "OFF"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = "Readable screen elements: ${diagnostics.visibleNodeCount} (${diagnostics.activePackage})",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (!diagnostics.lastError.isNullOrBlank()) {
+                        Text(
+                            text = "Last caught issue: ${diagnostics.lastError}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
                     }
                 }
             }
@@ -1002,24 +1073,24 @@ private fun DeviceControllerTab(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Beginner Step-by-Step Setup", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text("Beginner Step-by-Step Setup (Pixel & Samsung)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     Text(
-                        text = "Step 1: On Android 13+, tap \"App Info (Restricted Settings)\" above, tap the 3-dot menu in the top-right corner, and tap \"Allow restricted settings\".",
+                        text = "Step 1: Uninstall any older NOCA Pocket build first so only one 'NOCA Pocket Controller' appears in Android Accessibility Settings.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = "Step 2: Tap \"Accessibility Settings\" -> tap \"Downloaded apps\" -> tap \"NOCA Pocket\" -> switch \"Use NOCA Pocket\" ON -> tap \"Allow\".",
+                        text = "Step 2: Tap \"Accessibility Settings\" -> tap \"Downloaded apps\" (Pixel/Android) or \"Installed apps\" (Samsung) -> tap \"NOCA Pocket Controller\". If Android 13–15 says 'Restricted setting', dismiss the popup, then tap \"App Info (Restricted)\" above -> tap the 3-dot menu top right -> \"Allow restricted settings\".",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = "Step 3: Open the Router tab -> paste a free NVIDIA Build or Google Gemini API key into the Vault and tap \"Encrypt & Save\" so NOCA can reason smartly across all your apps.",
+                        text = "Step 3: Return to Accessibility Settings -> flip \"Use NOCA Pocket Controller\" ON -> tap \"Allow\". Also tap \"Fix Battery Sleep\" above and choose Unrestricted so Android never disconnects Accessibility in the background.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = "Step 4: Go back to the Agent tab, tap \"Start Call\", and talk naturally (e.g., \"Open Google Chrome and search for pizza\"). Say \"hang up\" or tap End Call when finished.",
+                        text = "Step 4: Open the Router tab -> paste a free Gemini or NVIDIA API key and tap \"Encrypt & Save\", then go to the Agent tab and tap \"Start Call\".",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

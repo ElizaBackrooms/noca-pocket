@@ -55,9 +55,9 @@ const BEGINNER_SETUP_STEPS = [
     image: setupAccessibilityImg,
     imageAlt: 'Android Accessibility settings showing Downloaded apps, NOCA Pocket switch turned on, and Allow button',
     bullets: [
-      'Open NOCA Pocket, go to the Device tab, and tap "Enable Accessibility" (or go to Settings -> Accessibility -> Downloaded apps).',
-      'Tap NOCA Pocket, flip the switch ON, and tap Allow on the confirmation popup.',
-      'Return to NOCA Pocket — you will see a green "Phone Control Active" card. If it still says Not Connected, toggle the switch OFF and back ON once.',
+      'First uninstall any older NOCA Pocket build so only one "NOCA Pocket Controller" appears in Android Accessibility Settings.',
+      'Open NOCA Pocket -> tap "Accessibility Settings" -> tap "Downloaded apps" (Pixel/Android) or "Installed apps" (Samsung) -> tap "NOCA Pocket Controller" -> flip ON -> tap Allow.',
+      'Tap "Unrestricted Battery" (or "Fix Battery Sleep" in the Device tab) so Android and Samsung never disconnect Accessibility in the background. You can verify live screen reading in the Device tab Diagnostics card.',
     ],
   },
   {
@@ -225,7 +225,7 @@ export const AndroidSetupView: React.FC<AndroidSetupViewProps> = ({
           <div>
             <p className="font-semibold">Quick Troubleshooting Tip</p>
             <p className="mt-0.5">
-              Install the latest <strong>v1.5.0</strong> APK (uninstall any older version first). Saving a Gemini, NVIDIA, OpenAI, or Anthropic key in the Router Vault now auto-enables cloud routing with a one-tap <strong>Test</strong> button, live screen vision on Android 11+, and background multi-app control with a draggable floating pill over Chrome, YouTube, or any app you open. If it ever says "Not Connected," unlock Restricted Settings in Step 2 and toggle Accessibility OFF and ON once.
+              Install the latest <strong>v1.5.1</strong> APK (uninstall any older version first so there is no duplicate <code>.debug</code> Accessibility entry). v1.5.1 hardens Accessibility against crashes and background disconnects, fixes Chrome/YouTube typing &amp; overlay focus, adds one-tap <strong>Unrestricted Battery</strong> and <strong>Live Accessibility Diagnostics</strong> in the Device tab, and deep-links straight to NOCA Pocket Controller in Android Settings.
             </p>
           </div>
         </div>

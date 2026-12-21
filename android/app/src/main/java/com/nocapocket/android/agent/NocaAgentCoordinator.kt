@@ -2,8 +2,13 @@ package com.nocapocket.android.agent
 
 import android.content.Context
 import android.content.Intent
+import android.database.ContentObserver
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
+import android.provider.Settings
+import android.view.accessibility.AccessibilityManager
 import com.nocapocket.android.model.AgentActionType
 import com.nocapocket.android.model.AgentRun
 import com.nocapocket.android.model.AgentStep
@@ -70,9 +75,41 @@ class NocaAgentCoordinator private constructor(context: Context) {
     val voiceRms: StateFlow<Float> = NocaLiveAgentService.rmsLevel
     val voiceError: StateFlow<String?> = NocaLiveAgentService.voiceError
 
+    private val _diagnostics = MutableStateFlow(NocaAccessibilityService.collectDiagnostics(appContext))
+    val diagnostics: StateFlow<AccessibilityDiagnostics> = _diagnostics.asStateFlow()
+
+    private var waitingBindPollJob: Job? = null
+
     init {
         refreshAccessibilityStatus()
+        registerAccessibilityObservers()
         bindLiveAgentService()
+    }
+
+    private fun registerAccessibilityObservers() {
+        runCatching {
+            val am = appContext.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+            am?.addAccessibilityStateChangeListener {
+                refreshAccessibilityStatus()
+            }
+        }
+        runCatching {
+            val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+                override fun onChange(selfChange: Boolean) {
+                    refreshAccessibilityStatus()
+                }
+            }
+            appContext.contentResolver.registerContentObserver(
+                Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES),
+                false,
+                observer
+            )
+        }
+        coordinatorScope.launch {
+            NocaAccessibilityService.connectionState.collect {
+                _diagnostics.value = NocaAccessibilityService.collectDiagnostics(appContext)
+            }
+        }
     }
 
     private fun bindLiveAgentService() {
@@ -98,33 +135,58 @@ class NocaAgentCoordinator private constructor(context: Context) {
     }
 
     fun refreshAccessibilityStatus() {
-        val state = NocaAccessibilityService.refreshConnectionStatus(appContext)
+        val diag = NocaAccessibilityService.collectDiagnostics(appContext)
+        _diagnostics.value = diag
+        val state = diag.state
         if (state == AccessibilityConnectionState.CONNECTED) {
+            waitingBindPollJob?.cancel()
+            waitingBindPollJob = null
             _uiState.update { prev ->
                 if (prev.statusBanner?.contains("Accessibility", ignoreCase = true) == true) {
                     prev.copy(statusBanner = "Phone control connected and ready.")
                 } else prev
             }
+        } else if (state == AccessibilityConnectionState.ENABLED_WAITING_BIND && waitingBindPollJob?.isActive != true) {
+            // Android can take 300-1500ms after returning from Settings to finish binding onServiceConnected()
+            waitingBindPollJob = coordinatorScope.launch {
+                repeat(8) {
+                    delay(500L)
+                    val next = NocaAccessibilityService.collectDiagnostics(appContext)
+                    _diagnostics.value = next
+                    if (next.state == AccessibilityConnectionState.CONNECTED) {
+                        return@launch
+                    }
+                }
+            }
         }
     }
 
     fun testAccessibilityControl() {
-        val status = NocaAccessibilityService.refreshConnectionStatus(appContext)
+        val diag = NocaAccessibilityService.collectDiagnostics(appContext)
+        _diagnostics.value = diag
         val svc = NocaAccessibilityService.instance
-        if (status != AccessibilityConnectionState.CONNECTED || svc == null) {
-            val msg = if (status == AccessibilityConnectionState.ENABLED_WAITING_BIND) {
-                "NOCA Pocket is turned ON in Settings, but Android hasn't bound it yet. Toggle it OFF and back ON in Accessibility Settings."
-            } else {
-                "Accessibility service is still off. Enable NOCA Pocket in Android Accessibility Settings."
+        if (diag.state != AccessibilityConnectionState.CONNECTED || svc == null) {
+            val msg = when {
+                diag.state == AccessibilityConnectionState.ENABLED_WAITING_BIND && !diag.batteryUnrestricted ->
+                    "NOCA Pocket is ON in Settings, but Android killed the background service. Tap 'Unrestricted Battery', then toggle NOCA Pocket OFF and back ON in Accessibility Settings."
+                diag.state == AccessibilityConnectionState.ENABLED_WAITING_BIND ->
+                    "NOCA Pocket is ON in Settings, but Android hasn't bound it yet. Toggle NOCA Pocket OFF and back ON in Accessibility Settings."
+                else ->
+                    "Accessibility is still off. Tap Accessibility Settings -> Downloaded/Installed apps -> NOCA Pocket -> Allow."
             }
             _uiState.update { it.copy(statusBanner = msg) }
             return
         }
         val pkg = svc.currentForegroundPackage()
         val count = svc.captureUiTree(65).size
+        val capsSummary = buildList {
+            if (diag.canRetrieveWindows) add("screen read")
+            if (diag.canPerformGestures) add("gestures")
+            if (diag.canTakeScreenshot) add("vision")
+        }.joinToString(", ").ifBlank { "basic" }
         _uiState.update {
             it.copy(
-                statusBanner = "Live phone control verified: reading $count screen elements in $pkg."
+                statusBanner = "Verified ($capsSummary): reading $count elements in $pkg."
             )
         }
     }
@@ -792,9 +854,9 @@ class NocaAgentCoordinator private constructor(context: Context) {
                     "Enable Accessibility in Android Settings so I can tap buttons."
                 } else {
                     val tapped = (!step.target.isNullOrBlank() && svc.tapNodeByText(step.target)) ||
-                        (step.tapX != null && step.tapY != null && svc.dispatchTapGesture(step.tapX, step.tapY))
+                        (step.tapX != null && step.tapY != null && svc.dispatchTapGestureAndAwait(step.tapX, step.tapY))
                     if (tapped) {
-                        delay(550)
+                        delay(500)
                         if (!step.target.isNullOrBlank()) {
                             "Tapped \"${step.target}\"."
                         } else {
@@ -815,12 +877,12 @@ class NocaAgentCoordinator private constructor(context: Context) {
                     "Enable Accessibility to type into apps."
                 } else if (text.isBlank()) {
                     "No text to type."
-                } else if (svc.typeText(text, step.target, submit = shouldSubmit)) {
+                } else if (svc.typeTextReliable(text, step.target, submit = shouldSubmit)) {
                     delay(450)
                     "Typed \"$text\"."
                 } else if (svc.tapNodeByText(step.target ?: "Search")) {
                     delay(550)
-                    if (svc.typeText(text, step.target, submit = shouldSubmit)) {
+                    if (svc.typeTextReliable(text, step.target, submit = shouldSubmit)) {
                         delay(450)
                         "Opened search and typed \"$text\"."
                     } else {
